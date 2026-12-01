@@ -148,13 +148,16 @@ function traceSummary(projectId: string, body: TraceSummaryRequest): TraceSummar
   return response;
 }
 
+const MAX_SERVICE_ERRORS_RANGE = 31 * DAY;
+
 /** Services by failed entry spans (SERVER spans and trace roots), now and in the window before. */
 function serviceErrors(projectId: string, body: ServiceErrorsRequest) {
   const range = requiredRange(body.timeRange);
   let from = range.from;
   const to = range.to;
-  const clamped = to - from > 7 * DAY;
-  if (clamped) from = to - 7 * DAY;
+  // Like the Site since v1.2.4 (span rollups): ranges over 31 days count the last 31.
+  const clamped = to - from > MAX_SERVICE_ERRORS_RANGE;
+  if (clamped) from = to - MAX_SERVICE_ERRORS_RANGE;
   const previousFrom = from - (to - from);
   const limit = Math.min(Math.max(Math.floor(body.limit || 10), 1), 50);
   const count = (start: number, end: number) => {

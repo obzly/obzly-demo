@@ -38,6 +38,21 @@ import { registerSql } from './sql';
 
 const HOUR = 3_600_000;
 
+/**
+ * When message patterns version 3 (Obzly v1.2.4) started on the demo's Site.
+ * A comparison that reaches back before it (with the Site's 30 minute margin
+ * for the rollover) says patterns were regrouped; a week on, only long ranges
+ * still do, as on an upgraded install.
+ */
+const PATTERN_VERSION_SINCE = Date.parse('2026-12-01T06:00:00Z');
+const PATTERN_VERSION_MARGIN = 30 * 60_000;
+
+/** patternVersionSince for a baseline starting at from, or undefined when it doesn't reach back. */
+export const patternVersionSince = (from: number): string | undefined =>
+  from < PATTERN_VERSION_SINCE + PATTERN_VERSION_MARGIN
+    ? new Date(PATTERN_VERSION_SINCE).toISOString()
+    : undefined;
+
 export function resolveRange(range: { from?: string; to?: string } | undefined, fallbackMs = HOUR) {
   const to = range?.to ? Date.parse(range.to) : Date.now();
   const from = range?.from ? Date.parse(range.from) : to - fallbackMs;
@@ -581,16 +596,20 @@ export function register(r: Router) {
       (a, b) => (b.change === 'new' ? 1 : 0) - (a.change === 'new' ? 1 : 0) || b.ratio - a.ratio,
     );
     const sum = (m: Map<string, number>) => [...m.values()].reduce((s, v) => s + v, 0);
+    const regrouped = patternVersionSince(baseline.from);
     const counts = {
       newCount: changes.filter((c) => c.change === 'new').length,
       spikeCount: changes.filter((c) => c.change === 'spike').length,
       dropCount: changes.filter((c) => c.change === 'drop').length,
       counted: true,
+      ...(regrouped ? { patternVersionSince: regrouped } : {}),
     };
     if (body.countOnly) {
       // Like the server: per-minute counts can't answer a message search.
       if (searchesMessage(body.query))
         return { changes: [], currentTotal: 0, baselineTotal: 0, counted: false };
+      // Without samples a regrouped pattern looks new (or dropped): count neither.
+      if (regrouped) Object.assign(counts, { newCount: 0, dropCount: 0 });
       return { changes: [], currentTotal: sum(cur), baselineTotal: sum(base), ...counts };
     }
     return {

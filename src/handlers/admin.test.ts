@@ -196,11 +196,38 @@ describe('demo admin area', () => {
     expect(verified).toMatchObject({ userId: DEMO_USER_ID });
     expect(verified.token).toBeTruthy();
 
-    // With MFA turned off in the profile, sign-in skips the code.
-    await call(router, 'POST', '/users/mfa/disable', { code: '123456' });
-    const direct = await call<SignInResponse>(router, 'POST', '/users/signin', signIn);
-    expect(direct.token).toBeTruthy();
-    expect(direct.mfaRequired).toBeUndefined();
+    // MFA is required for every account: after an admin reset, sign-in sets it up
+    // (login-setup, then login-enable) instead of handing out a token.
+    await call(router, 'POST', `/users/${DEMO_USER_ID}/reset-mfa`);
+    const setup = await call<SignInResponse>(router, 'POST', '/users/signin', signIn);
+    expect(setup).toMatchObject({ mfaSetupRequired: true });
+    expect(setup.token).toBeUndefined();
+    expect(
+      await call(router, 'POST', '/users/mfa/login-setup', { mfaToken: setup.mfaToken }),
+    ).toMatchObject({ secret: expect.any(String) });
+    const enabled = await call<SignInResponse>(router, 'POST', '/users/mfa/login-enable', {
+      mfaToken: setup.mfaToken,
+      code: '301744',
+    });
+    expect(enabled.token).toBeTruthy();
+    expect(await call(router, 'GET', '/users/mfa/status')).toMatchObject({
+      enabled: true,
+      required: true,
+    });
+    expect(await call(router, 'POST', '/users/signin', signIn)).toMatchObject({
+      mfaRequired: true,
+    });
+  });
+
+  it('drops the retired MFA-for-everyone switch from user settings', async () => {
+    const saved = await call<Record<string, unknown>>(router, 'PUT', '/users/settings', {
+      isAllowMemberInvitations: false,
+      isMfaRequiredForEveryone: false,
+    });
+    expect(saved).not.toHaveProperty('isMfaRequiredForEveryone');
+    const settings = await call<Record<string, unknown>>(router, 'GET', '/users/settings');
+    expect(settings).toMatchObject({ isAllowMemberInvitations: false });
+    expect(settings).not.toHaveProperty('isMfaRequiredForEveryone');
   });
 
   it('access tokens, connected apps, MFA and SSO', async () => {
@@ -218,8 +245,18 @@ describe('demo admin area', () => {
     const apps = await call<{ apps: OAuthConnectedApp[] }>(router, 'GET', '/oauth/connected-apps');
     expect(apps.apps.map((a) => a.clientName)).toContain('Claude Desktop (MCP)');
 
-    await rejects(call(router, 'POST', '/users/mfa/disable', { code: 'abc' }), 400);
-    await call(router, 'POST', '/users/mfa/disable', { code: '123456' });
+    // MFA can't be turned off: the route stays, refused like the Site's.
+    await expect(
+      call(router, 'POST', '/users/mfa/disable', { code: '123456' }),
+    ).rejects.toMatchObject({
+      status: 400,
+      message: expect.stringContaining("can't be turned off"),
+    });
+    expect(await call(router, 'GET', '/users/mfa/status')).toMatchObject({
+      enabled: true,
+      required: true,
+    });
+    await call(router, 'POST', `/users/${DEMO_USER_ID}/reset-mfa`);
     const me = await call<UserProfile>(router, 'GET', `/users/${DEMO_USER_ID}`);
     expect(me.mfaEnabled).toBe(false);
     // bootstrap's /users/me and /users/mfa/status follow the same record.

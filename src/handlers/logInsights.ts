@@ -22,7 +22,7 @@ import {
 import { fieldValue, matcher } from '../query/evalNode';
 import { DemoError, type Router } from '../router';
 import { requireProject } from './bootstrap';
-import { logStats, resolveRange } from './logs';
+import { logStats, patternVersionSince, resolveRange } from './logs';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -172,6 +172,7 @@ function patternTrends(projectId: string, body: PatternTrendsRequest) {
     dropCount: count('drop'),
     patterns,
     partial: false,
+    patternVersionSince: patternVersionSince(from - 7 * DAY),
   };
 }
 

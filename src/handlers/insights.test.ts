@@ -27,7 +27,7 @@ import type { ServiceErrorsResponse, TraceSummaryResponse } from '../../entity/t
 import type { UserDetail, UsersSummary } from '../../entity/users';
 import type { WebAnalyticsReport, WebAnalyticsSettings } from '../../entity/webAnalytics';
 import { resetDemo } from '../store';
-import { PROJECT_ID, incidentStart } from '../world';
+import { PROJECT_ID, STAGING_PROJECT_ID, incidentStart } from '../world';
 import { call } from './admin.testkit';
 import { buildRouter } from './index';
 
@@ -78,6 +78,26 @@ describe('overview', () => {
     expect(['payments', 'checkout', 'storefront', 'ingress-nginx']).toContain(
       errors.services[0].serviceName,
     );
+  });
+
+  it('counts service errors over at most the last 31 days', async () => {
+    const to = Date.now();
+    const clampedRange = await call<ServiceErrorsResponse>(
+      router,
+      'POST',
+      `/traces/query/service-errors/${PROJECT_ID}`,
+      { timeRange: { from: iso(to - 90 * 86_400_000), to: iso(to) } },
+    );
+    expect(clampedRange.clamped).toBe(true);
+    expect(Date.parse(clampedRange.to) - Date.parse(clampedRange.from)).toBe(31 * 86_400_000);
+    const month = await call<ServiceErrorsResponse>(
+      router,
+      'POST',
+      `/traces/query/service-errors/${PROJECT_ID}`,
+      { timeRange: { from: iso(to - 30 * 86_400_000), to: iso(to) } },
+    );
+    expect(month.clamped).toBe(false);
+    expect(month.services.length).toBeGreaterThan(0);
   });
 
   it('counts an incident session’s error signals per service', async () => {
@@ -134,6 +154,26 @@ describe('overview', () => {
     ]);
     expect(byName.get('legacy-fluent-bit')?.health).toBe('stopped');
     expect(status.sources[0].health).not.toBe('sending');
+
+    // Refused data per signal and reason in the last 24 h, most first.
+    expect(status.refusedWindowHours).toBe(24);
+    const refused = status.refused ?? [];
+    expect(refused.map((r) => `${r.signal}/${r.reason}`)).toEqual([
+      'metrics/INGEST_UNAVAILABLE',
+      'traces/BATCH_TOO_LARGE',
+      'logs/LOG_TOO_LARGE',
+    ]);
+    expect(refused.map((r) => r.retried)).toEqual([true, false, false]);
+    for (const r of refused) {
+      expect(Date.now() - Date.parse(r.lastAt)).toBeLessThan(24 * 3_600_000);
+      expect(r.count).toBeGreaterThan(0);
+    }
+    const staging = await call<IngestionStatus>(
+      router,
+      'GET',
+      `/projects/${STAGING_PROJECT_ID}/ingestion-status`,
+    );
+    expect(staging.refused).toEqual([]);
   });
 
   it('adds RED, type and health to service map nodes', async () => {
@@ -230,6 +270,32 @@ describe('logs insights', () => {
       },
     );
     expect(search.counted).toBe(false);
+  });
+
+  it('says when a comparison reaches back before patterns were regrouped', async () => {
+    // Pattern version 3 started on the demo's Site at 2026-12-01 06:00 UTC.
+    const since = Date.parse('2026-12-01T06:00:00Z');
+    const range = (from: number) => ({ from: iso(from), to: iso(from + 15 * 60_000) });
+    const trends = (from: number) =>
+      call<PatternTrendsResponse>(router, 'POST', `/logs/query/pattern-trends/${PROJECT_ID}`, {
+        timeRange: range(from),
+      });
+    // Trends compare with the 7 days before the range.
+    expect((await trends(since + 2 * 86_400_000)).patternVersionSince).toBe(iso(since));
+    expect((await trends(since + 8 * 86_400_000)).patternVersionSince).toBeUndefined();
+
+    const changes = (baselineFrom: number, countOnly?: boolean) =>
+      call<PatternChangesResponse>(router, 'POST', `/logs/query/changes/${PROJECT_ID}`, {
+        current: range(baselineFrom + HOUR),
+        baseline: { from: iso(baselineFrom), to: iso(baselineFrom + HOUR) },
+        countOnly,
+      });
+    const regrouped = await changes(since - HOUR, true);
+    expect(regrouped.patternVersionSince).toBe(iso(since));
+    // Like the Site, a countOnly answer counts neither new nor dropped then.
+    expect(regrouped).toMatchObject({ newCount: 0, dropCount: 0, counted: true });
+    expect((await changes(since - HOUR)).patternVersionSince).toBe(iso(since));
+    expect((await changes(since + HOUR)).patternVersionSince).toBeUndefined();
   });
 
   it('computes log panel measures, top groups and log bands', async () => {
@@ -420,18 +486,22 @@ describe('notification templates and incident notifications', () => {
     expect(checkout.description).toContain('runbook');
   });
 
-  it('creates write tokens and appends dashboard panels', async () => {
+  it('refuses write tokens while MCP write is off, and appends dashboard panels', async () => {
+    const listed = await call<{ writeAvailable: boolean }>(router, 'GET', '/access-tokens');
+    expect(listed.writeAvailable).toBe(false);
+    await expect(
+      call(router, 'POST', '/access-tokens', { name: 'agent', expiresInDays: 30, write: true }),
+    ).rejects.toMatchObject({
+      status: 400,
+      message: 'write access for MCP is turned off on this server',
+    });
     const created = await call<{ accessToken: { scopes: string[] } }>(
       router,
       'POST',
       '/access-tokens',
-      {
-        name: 'agent',
-        expiresInDays: 30,
-        write: true,
-      },
+      { name: 'agent', expiresInDays: 30 },
     );
-    expect(created.accessToken.scopes).toContain('mcp:write');
+    expect(created.accessToken.scopes).toEqual(['mcp:read']);
     const {
       dashboards: [dashboard],
     } = await call<{ dashboards: { id: string }[] }>(
