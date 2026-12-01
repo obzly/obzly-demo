@@ -12,7 +12,6 @@ import { users } from '../seed/users';
 import { collection, newId, value } from '../store';
 import {
   DATA_DAYS,
-  DEMO_TOKEN,
   DEMO_USER,
   DEMO_USER_ID,
   PROJECT_ID,
@@ -75,7 +74,6 @@ const USERS_SETTINGS_DEFAULTS: UsersSettings = {
   isAllowExternalRegistrations: false,
   isAllowMemberInvitations: true,
   isMemberAllowedToCreateProjects: false,
-  isMfaRequiredForEveryone: false,
   defaultThemeMode: 'system',
   defaultLightTheme: 'emerald-light',
   defaultDarkTheme: 'emerald-dark',
@@ -84,10 +82,22 @@ const USERS_SETTINGS_DEFAULTS: UsersSettings = {
 
 const storedUsersSettings = value<UsersSettings>('usersSettings', () => USERS_SETTINGS_DEFAULTS);
 
-/** Settings saved before the theme fields existed get their defaults. */
+/**
+ * Settings saved before the theme fields existed get their defaults. The MFA
+ * switch saved before v1.2.4 is dropped: MFA is required for every account.
+ */
+const withoutRetired = (settings: UsersSettings): UsersSettings => {
+  const { isMfaRequiredForEveryone: _retired, ...rest } = settings as UsersSettings & {
+    isMfaRequiredForEveryone?: boolean;
+  };
+  void _retired;
+  return rest;
+};
+
 export const usersSettings = {
-  get: (): UsersSettings => ({ ...USERS_SETTINGS_DEFAULTS, ...storedUsersSettings.get() }),
-  set: (next: UsersSettings): UsersSettings => storedUsersSettings.set(next),
+  get: (): UsersSettings =>
+    withoutRetired({ ...USERS_SETTINGS_DEFAULTS, ...storedUsersSettings.get() }),
+  set: (next: UsersSettings): UsersSettings => storedUsersSettings.set(withoutRetired(next)),
 };
 
 const projectDefaults = (id: string, name: string, createdDaysAgo: number): Project => ({
@@ -216,19 +226,22 @@ export function register(r: Router) {
       throw new DemoError(400, `unknown dark theme "${body.defaultDarkTheme}"`);
     return usersSettings.set({ ...usersSettings.get(), ...body });
   });
+  // MFA is required for every account (v1.2.4).
   r.get('/users/mfa/status', () => ({
     enabled: demoUserMfa(),
-    required: false,
+    required: true,
     satisfiedByIdentityProvider: false,
   }));
   r.get('/users/is-any-user-exist', () => ({ isExist: true }));
   r.get('/users/admin/has-password', () => ({ hasPassword: true, isRegistrationEnabled: false }));
-  // Any email and password sign in as the demo user. With MFA on (the seed)
-  // the app asks for a code next, which admin.ts's login-verify accepts.
+  // Any email and password sign in as the demo user. MFA is required for
+  // every account: with it on (the seed) the app asks for a code next, which
+  // admin.ts's login-verify accepts; after an admin reset it sets MFA up first
+  // (login-setup, then login-enable). Sign-in never hands out a token itself.
   r.post('/users/signin', () =>
     demoUserMfa()
       ? { mfaRequired: true, mfaToken: DEMO_MFA_CHALLENGE }
-      : { token: DEMO_TOKEN, userId: DEMO_USER_ID, email: currentUser().email },
+      : { mfaSetupRequired: true, mfaToken: DEMO_MFA_CHALLENGE },
   );
   r.post('/users/logout', () => ({ message: 'Signed out' }));
   r.put('/users/change-password', () => ({

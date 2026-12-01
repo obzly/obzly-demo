@@ -315,6 +315,12 @@ const tokenSeed = (
   lastUsedAt: usedAgo === null ? null : ago(usedAgo),
 });
 
+/**
+ * MCP_WRITE_ENABLED, off by default since v1.2.4 like a new install: tokens
+ * that hold mcp:write are served read-only and new ones can't ask for it.
+ */
+const MCP_WRITE_ENABLED: boolean = false;
+
 const accessTokens = collection<AccessTokenRecord>('accessTokens', () => [
   tokenSeed('claude-code', 'Claude Code MCP (laptop)', 21 * DAY, 90, 35 * MINUTE),
   tokenSeed('ci-runbooks', 'Runbook automation', 48 * DAY, 365, 3 * HOUR, true),
@@ -708,15 +714,22 @@ function registerIdentity(r: Router) {
     recordAudit('MFA enabled');
     return { message: 'MFA enabled' };
   });
-  r.post('/users/mfa/disable', (req) => {
-    requireCode(req.body);
-    users.update(DEMO_USER_ID, { mfaEnabled: false });
-    recordAudit('MFA disabled');
-    return { message: 'MFA disabled' };
+  // Kept for API compatibility like the Site's: MFA is required for every
+  // account, so turning it off is always refused (an admin reset is the
+  // lost-device path).
+  r.post('/users/mfa/disable', () => {
+    if (!users.get(DEMO_USER_ID)?.mfaEnabled)
+      throw new DemoError(400, 'MFA is not enabled on this account');
+    throw new DemoError(
+      400,
+      "MFA is required for every account and can't be turned off; if you lost your device, ask an admin to reset it",
+    );
   });
   r.post('/users/mfa/login-setup', () => mfaSetup());
   r.post('/users/mfa/login-enable', (req) => {
     requireCode(req.body);
+    users.update(DEMO_USER_ID, { mfaEnabled: true });
+    recordAudit('MFA enabled');
     return { token: DEMO_TOKEN, userId: DEMO_USER_ID, email: currentUser().email };
   });
   r.post('/users/mfa/login-verify', (req) => {
@@ -732,12 +745,15 @@ function registerIdentity(r: Router) {
         .find((t) => t.userId === DEMO_USER_ID)
         .sort((a, b) => resolveWhen(b.createdAt, now) - resolveWhen(a.createdAt, now))
         .map((t) => toAccessToken(t, now)),
+      writeAvailable: MCP_WRITE_ENABLED,
     };
   });
   r.post('/access-tokens', (req) => {
     const body = (req.body ?? {}) as { name?: string; expiresInDays?: number; write?: boolean };
     const name = (body.name ?? '').trim();
     if (!name) throw new DemoError(400, 'name is required');
+    if (body.write && !MCP_WRITE_ENABLED)
+      throw new DemoError(400, 'write access for MCP is turned off on this server');
     if (![30, 90, 365].includes(Number(body.expiresInDays)))
       throw new DemoError(400, 'expiresInDays must be 30, 90 or 365');
     if (accessTokens.find((t) => t.userId === DEMO_USER_ID).length >= 20)

@@ -4,6 +4,7 @@
 // points from the same traffic curve.
 import type {
   IngestionHealth,
+  IngestionRefusal,
   IngestionSignal,
   IngestionSource,
   IngestionStatus,
@@ -21,6 +22,7 @@ const DAY = 24 * HOUR;
 const QUIET_AFTER = 5 * MINUTE;
 const STOPPED_AFTER = DAY;
 const RATE_WINDOW = 15 * MINUTE;
+const REFUSED_WINDOW = DAY;
 
 /** Spans a traced service writes per log line, roughly. */
 const SPANS_PER_LOG = 2.6;
@@ -96,6 +98,46 @@ function nightlyLastSeen(now: number): number {
   const runStart = runEnd - 20 * MINUTE;
   if (now >= runStart && now < runEnd) return now - 4_000;
   return now >= runEnd ? runEnd : runEnd - DAY;
+}
+
+/**
+ * What production's receivers refused in the last day, most first (v1.2.4): a
+ * broker restart that told metric senders to retry, oversized spans from the
+ * support assistant's long LLM conversations, and the nightly export's
+ * occasional multi-MB line. The others refused nothing.
+ */
+function refusals(projectId: string, now: number): IngestionRefusal[] {
+  if (projectId !== PROJECT_ID) return [];
+  const day = Math.floor(now / DAY);
+  const vary = (key: string, base: number, spread: number) =>
+    base + (hashString(`${key}\n${day}`) % spread);
+  const at = (t: number) => new Date(Math.floor(t / MINUTE) * MINUTE).toISOString();
+  const refused: IngestionRefusal[] = [
+    {
+      signal: 'metrics',
+      reason: 'INGEST_UNAVAILABLE',
+      count: vary('metrics', 1_620, 400),
+      lastAt: at(now - 7 * HOUR - 12 * MINUTE),
+      retried: true,
+    },
+    {
+      signal: 'traces',
+      reason: 'BATCH_TOO_LARGE',
+      count: vary('traces', 240, 120),
+      lastAt: at(now - 2 * HOUR - 41 * MINUTE),
+      retried: false,
+    },
+    {
+      signal: 'logs',
+      reason: 'LOG_TOO_LARGE',
+      count: vary('logs', 9, 12),
+      lastAt: at(nightlyLastSeen(now) - 6 * MINUTE),
+      retried: false,
+    },
+  ];
+  return refused
+    .filter((r) => now - Date.parse(r.lastAt) < REFUSED_WINDOW)
+    .sort((a, b) => b.count - a.count);
 }
 
 export function ingestionStatus(projectId: string, now = Date.now()): IngestionStatus {
@@ -270,6 +312,8 @@ export function ingestionStatus(projectId: string, now = Date.now()): IngestionS
     quietAfterMinutes: QUIET_AFTER / MINUTE,
     stoppedAfterHours: STOPPED_AFTER / HOUR,
     rateWindowMinutes: RATE_WINDOW / MINUTE,
+    refused: refusals(projectId, now),
+    refusedWindowHours: REFUSED_WINDOW / HOUR,
   };
 }
 
