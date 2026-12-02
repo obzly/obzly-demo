@@ -499,7 +499,7 @@ describe('notification templates and incident notifications', () => {
       router,
       'POST',
       '/access-tokens',
-      { name: 'agent', expiresInDays: 30 },
+      { name: 'agent', expiresInDays: 30, mfaCode: '123456' },
     );
     expect(created.accessToken.scopes).toEqual(['mcp:read']);
     const {

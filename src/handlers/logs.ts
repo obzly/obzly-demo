@@ -30,7 +30,7 @@ import {
 } from '../gen/logs';
 import { probeRunLogs } from '../gen/synthetics';
 import { goDuration, ndjson, sleep } from '../lib/http';
-import { fieldValue, matcher, normalizeField } from '../query/evalNode';
+import { fieldValue, matcher, normalizeField, scansMessages } from '../query/evalNode';
 import { DemoError, type Router } from '../router';
 import { DATA_DAYS, PROJECT_ID, WORKLOADS, dataStart, deploysFor, podsFor } from '../world';
 import { requireProject } from './bootstrap';
@@ -73,6 +73,9 @@ interface SearchResult {
   executedIn: string;
 }
 
+/** Longer than this, a text search's total isn't counted (it would pass the count's 30 s). */
+const COUNT_SCAN_LIMIT = 7 * 24 * HOUR;
+
 function search(projectId: string, req: LogQueryRequest): SearchResult {
   const started = performance.now();
   const { from, to } = resolveRange(req.timeRange, 14 * 24 * HOUR);
@@ -109,16 +112,22 @@ function search(projectId: string, req: LogQueryRequest): SearchResult {
   const last = logs[logs.length - 1];
   const partial = !walked.complete && !hasMore;
   let total = -1;
+  let countSkipped = false;
   if (req.trackTotal !== false && !req.cursor) {
-    total =
-      !hasMore && walked.complete && !req.offset
-        ? logs.length
-        : totalLogs(projectId, from, to, predicate);
-    if (total < logs.length) total = logs.length;
+    if (!hasMore && walked.complete && !req.offset) {
+      total = logs.length;
+    } else if (to - from > COUNT_SCAN_LIMIT && scansMessages(req.query)) {
+      // The Site gives the count 30 s (v1.2.5); a text search over more than
+      // a week of a busy project runs past it, so the page comes back uncounted.
+      countSkipped = true;
+    } else {
+      total = Math.max(totalLogs(projectId, from, to, predicate), logs.length);
+    }
   }
   return {
     logs,
     total,
+    countSkipped: countSkipped || undefined,
     nextCursor: hasMore && last ? `${last.ts}|${last.id}` : undefined,
     partial: partial || undefined,
     searchedThrough: partial ? new Date(walked.reached).toISOString() : undefined,
@@ -436,6 +445,7 @@ export function register(r: Router) {
       nextCursor: result.nextCursor,
       partial: result.partial,
       searchedThrough: result.searchedThrough,
+      countSkipped: result.countSkipped,
     };
   });
 
@@ -469,6 +479,7 @@ export function register(r: Router) {
         executedIn: result.executedIn,
         partial: result.partial,
         searchedThrough: result.searchedThrough,
+        countSkipped: result.countSkipped,
       });
     }, req.signal);
   });

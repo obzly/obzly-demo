@@ -35,10 +35,10 @@ const MORE_SITES = 'Registering another Site (it needs a real Obzly Site to conn
 export const DEMO_VERSION: string =
   (import.meta.env.VITE_APP_VERSION as string | undefined) || '1.0.0';
 
-/** Schema: the newest migration this build ships, applied 9 days ago. */
-const SCHEMA_VERSION = 20261112090000;
+/** Schema: the newest migration this build ships (v1.2.5's), applied 9 days ago. */
+const SCHEMA_VERSION = 20261203101500;
 const RECENT_MIGRATIONS = [
-  20261112090000, 20261111090000, 20261110090000, 20261102120000, 20261027110000,
+  20261203101500, 20261202173200, 20261202173100, 20261202170500, 20261202152000,
 ];
 
 const fromVersion = (version: number) => {
@@ -130,7 +130,7 @@ function schemaStatus(now: number): UpgradeStatus['schema'] {
   return {
     currentVersion: SCHEMA_VERSION,
     latestAvailable: SCHEMA_VERSION,
-    appliedCount: 71,
+    appliedCount: 102,
     state: 'up-to-date',
     releasesAhead: 0,
     recent: RECENT_MIGRATIONS.map((version) => ({

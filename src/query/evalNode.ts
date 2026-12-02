@@ -103,6 +103,20 @@ export function matches(log: GenLog, node: QueryNode | null | undefined): boolea
   }
 }
 
+/** Whether a query searches message text (contains / not contains), which reads every line. */
+export function scansMessages(node: QueryNode | null | undefined): boolean {
+  if (!node) return false;
+  if (node.type === 'condition') {
+    const c = node.condition;
+    return (
+      !!c &&
+      normalizeField(c.field) === 'message' &&
+      (c.operator === 'contains' || c.operator === 'not_contains')
+    );
+  }
+  return (node.logic?.children ?? []).some((child) => scansMessages(child));
+}
+
 /** Builds a predicate once per request. */
 export const matcher =
   (node: QueryNode | null | undefined) =>

@@ -15,10 +15,12 @@ import type {
   UserProfile,
 } from '../../entity/users';
 import { DemoError } from '../router';
+import { MCP_AUDIT_SINCE } from '../seed/mcpActivity';
 import { PERSON } from '../seed/people';
+import { isFreshSignIn, isSignedOut, resetSession, startSession } from '../seed/session';
 import { DEMO_SITE_ID } from '../seed/site';
 import { resetDemo } from '../store';
-import { DEMO_USER_ID, PROJECT_ID } from '../world';
+import { DEMO_USER_ID, PROJECT_ID, STAGING_PROJECT_ID } from '../world';
 import { register } from './admin';
 import { call, routerWith } from './admin.testkit';
 import { register as alerting } from './alerting';
@@ -234,10 +236,11 @@ describe('demo admin area', () => {
     const created = await call<CreateAccessTokenResponse>(router, 'POST', '/access-tokens', {
       name: 'cli',
       expiresInDays: 30,
+      mfaCode: '123456',
     });
     expect(created.token).toMatch(/^obz_demo_pat_/);
     const tokens = await call<{ accessTokens: AccessToken[] }>(router, 'GET', '/access-tokens');
-    expect(tokens.accessTokens).toHaveLength(3);
+    expect(tokens.accessTokens).toHaveLength(4);
     for (const t of tokens.accessTokens)
       expect(Date.parse(t.expiresAt)).toBeGreaterThan(Date.now());
     await call(router, 'DELETE', `/access-tokens/${created.accessToken.id}`);
@@ -332,6 +335,292 @@ describe('demo admin area', () => {
     expect(log.auditLogs.map((l) => l.message)).toContain(
       'SSO connector Fabrikam SSO: provider MFA trust changed from amr to always',
     );
+  });
+});
+
+// v1.2.5 shapes, kept local so the tests also type check against v1.2.4's frontend.
+interface Scope {
+  sites: string[];
+  projects: string[];
+  toolsets: string[];
+}
+interface Activity {
+  calls: number;
+  failed: number;
+  lastCallAt?: string | null;
+}
+interface Token {
+  id: string;
+  name: string;
+  scopes: string[];
+  lastUsedAt?: string | null;
+  scope: Scope;
+  activity?: Activity | null;
+}
+interface TokenList {
+  accessTokens: Token[];
+  writeAvailable: boolean;
+  toolsets: { name: string; title: string; description: string }[];
+  activityDays: number;
+}
+interface Call {
+  createdAt: string;
+  kind: string;
+  name: string;
+  site?: string;
+  project?: string;
+  outcome: string;
+  status?: number;
+}
+interface Key {
+  id: string;
+  name: string;
+  scopes: string[];
+  token?: string;
+}
+interface AuditPage {
+  auditLogs: { message: string; tokenId?: string | null; category?: string | null }[];
+  total: number;
+}
+
+describe('demo v1.2.5: MCP token scope and activity, API key scopes, sessions', () => {
+  beforeEach(() => {
+    resetDemo();
+    resetSession();
+  });
+
+  it('lists tokens with their scope, 30-day activity and the toolsets', async () => {
+    const list = await call<TokenList>(router, 'GET', '/access-tokens');
+    expect(list.activityDays).toBe(30);
+    expect(list.toolsets.map((t) => t.name)).toEqual([
+      'core',
+      'dashboards',
+      'correlation',
+      'synthetics',
+      'inventory',
+      'cost',
+      'posture',
+      'ai_usage',
+      'web_analytics',
+      'write',
+    ]);
+    const byName = Object.fromEntries(list.accessTokens.map((t) => [t.name, t]));
+    expect(byName['Claude Code MCP (laptop)'].scope).toEqual({
+      sites: [],
+      projects: [PROJECT_ID],
+      toolsets: ['core', 'dashboards', 'correlation'],
+    });
+    // From before toolsets existed: every tool.
+    expect(byName['Runbook automation'].scope.toolsets).toEqual(['all']);
+    expect(byName['Cursor (cloud cost review)'].scope.sites).toEqual([DEMO_SITE_ID]);
+    const activity = byName['Claude Code MCP (laptop)'].activity;
+    expect(activity?.calls).toBeGreaterThan(20);
+    expect(activity?.failed).toBeLessThan(activity?.calls ?? 0);
+    expect(Date.parse(activity?.lastCallAt ?? '')).toBeLessThanOrEqual(Date.now());
+    // Last used follows the newest call.
+    expect(byName['Claude Code MCP (laptop)'].lastUsedAt).not.toBeNull();
+
+    const apps = await call<{
+      apps: (OAuthConnectedApp & { scope?: Scope; activity?: Activity })[];
+    }>(router, 'GET', '/oauth/connected-apps');
+    const bot = apps.apps.find((a) => a.clientName === 'Harborline ops bot');
+    expect(bot?.scope?.toolsets).toEqual(['core', 'synthetics', 'inventory']);
+    expect(bot?.activity?.calls).toBeGreaterThan(0);
+  });
+
+  it("lists a token's newest 50 calls, newest first, inside its scope or refused", async () => {
+    const [token] = (await call<TokenList>(router, 'GET', '/access-tokens')).accessTokens.filter(
+      (t) => t.name === 'Claude Code MCP (laptop)',
+    );
+    const { calls } = await call<{ calls: Call[] }>(
+      router,
+      'GET',
+      `/access-tokens/${token.id}/activity`,
+    );
+    expect(calls).toHaveLength(50);
+    const times = calls.map((c) => Date.parse(c.createdAt));
+    expect([...times].sort((a, b) => b - a)).toEqual(times);
+    for (const c of calls) {
+      expect(['tool', 'resource']).toContain(c.kind);
+      expect(c.site).toBe(DEMO_SITE_ID);
+      if (c.project === STAGING_PROJECT_ID) expect(c.outcome).toBe('refused');
+    }
+    expect(await call(router, 'GET', '/access-tokens/no-such-token/activity')).toEqual({
+      calls: [],
+    });
+  });
+
+  it('creates and edits a token scope with the MFA code; write needs write access', async () => {
+    const body = { name: 'Grafana MCP', expiresInDays: 90 };
+    await expect(call(router, 'POST', '/access-tokens', body)).rejects.toMatchObject({
+      status: 400,
+      message: 'MFA code required to create an access token',
+    });
+    await rejects(call(router, 'POST', '/access-tokens', { ...body, mfaCode: '12' }), 400);
+    await expect(
+      call(router, 'POST', '/access-tokens', { ...body, mfaCode: '123456', toolsets: ['bogus'] }),
+    ).rejects.toMatchObject({ message: 'invalid token scope: unknown toolset "bogus"' });
+    await expect(
+      call(router, 'POST', '/access-tokens', { ...body, mfaCode: '123456', toolsets: ['write'] }),
+    ).rejects.toMatchObject({ message: expect.stringContaining('need write access') });
+    const created = await call<{ accessToken: Token }>(router, 'POST', '/access-tokens', {
+      ...body,
+      mfaCode: '123456',
+      sites: [DEMO_SITE_ID],
+      projects: [PROJECT_ID],
+      toolsets: ['dashboards'],
+    });
+    expect(created.accessToken.scope).toEqual({
+      sites: [DEMO_SITE_ID],
+      projects: [PROJECT_ID],
+      toolsets: ['core', 'dashboards'],
+    });
+
+    const id = created.accessToken.id;
+    await rejects(call(router, 'PATCH', `/access-tokens/${id}`, { toolsets: [] }), 400);
+    await rejects(
+      call(router, 'PATCH', `/access-tokens/${id}`, { mfaCode: '123456', projects: ['shop'] }),
+      400,
+    );
+    await rejects(
+      call(router, 'PATCH', `/access-tokens/${id}`, { mfaCode: '123456', toolsets: ['write'] }),
+      400,
+    );
+    const edited = await call<Token>(router, 'PATCH', `/access-tokens/${id}`, {
+      mfaCode: '123456',
+      sites: [],
+      projects: [],
+      toolsets: ['cost', 'posture'],
+    });
+    expect(edited.scope).toEqual({
+      sites: [],
+      projects: [],
+      toolsets: ['core', 'cost', 'posture'],
+    });
+    await rejects(
+      call(router, 'PATCH', '/access-tokens/no-such-token', { mfaCode: '123456' }),
+      404,
+    );
+    // A write token keeps its write toolset when edited.
+    const runbooks = (await call<TokenList>(router, 'GET', '/access-tokens')).accessTokens.find(
+      (t) => t.name === 'Runbook automation',
+    );
+    const kept = await call<Token>(router, 'PATCH', `/access-tokens/${runbooks?.id}`, {
+      mfaCode: '123456',
+      toolsets: ['write', 'dashboards'],
+    });
+    expect(kept.scope.toolsets).toEqual(['core', 'dashboards', 'write']);
+
+    // Newest first: the runbook token's change, then this one's.
+    const log = await call<AuditPage>(router, 'GET', '/audit-logs/global?limit=5');
+    expect(log.auditLogs[1].message).toMatch(
+      /^Access token scope changed: Grafana MCP \(obz_demo_pat_\w+\.\.\.\), all sites, all projects, toolsets core, cost, posture$/,
+    );
+  });
+
+  it('keeps MCP activity in the audit log: "Only MCP activity" and one token', async () => {
+    const all = await call<AuditPage>(router, 'GET', '/audit-logs/global?limit=1000');
+    const mcp = await call<AuditPage>(router, 'GET', '/audit-logs/global?category=mcp&limit=1000');
+    expect(mcp.total).toBeGreaterThan(100);
+    expect(mcp.total).toBeLessThan(all.total);
+    expect(mcp.auditLogs.every((l) => l.category === 'mcp' && l.tokenId)).toBe(true);
+    expect(mcp.auditLogs[0].message).toMatch(
+      /^MCP (tool|resource) \w[\w-]* by (access token|OAuth app) ".+" \(.+\): site "harborline-eu", .*arguments sha256:[0-9a-f]{16}; (ok, \d+ bytes returned|failed \(status \d+\)|refused \(outside the token's scope\))$/,
+    );
+    expect(all.auditLogs.some((l) => l.category === null)).toBe(true);
+    const oldest = Date.parse(
+      (
+        await call<{ auditLogs: { createdAt: string }[] }>(
+          router,
+          'GET',
+          '/audit-logs/global?category=mcp&sortOrder=asc&limit=1',
+        )
+      ).auditLogs[0].createdAt,
+    );
+    expect(oldest).toBeGreaterThanOrEqual(Date.now() - MCP_AUDIT_SINCE - 60_000);
+
+    const one = await call<AuditPage>(
+      router,
+      'GET',
+      '/audit-logs/global?category=mcp&tokenId=oauth-ops-bot&limit=1000',
+    );
+    expect(one.total).toBeGreaterThan(0);
+    expect(one.auditLogs.every((l) => l.tokenId === 'oauth-ops-bot')).toBe(true);
+    await rejects(call(router, 'GET', '/audit-logs/global?tokenId=nope'), 400);
+    // MCP calls carry no project.
+    const project = await call<AuditPage>(router, 'GET', `/projects/${PROJECT_ID}/audit-logs`);
+    expect(project.auditLogs.some((l) => l.message.startsWith('MCP '))).toBe(false);
+  });
+
+  it('API keys: ingest always, opt-in cloud and read, changes audited', async () => {
+    const list = await call<{ apiKeys: Key[] }>(router, 'GET', `/projects/api-keys/${PROJECT_ID}`);
+    const byName = Object.fromEntries(list.apiKeys.map((k) => [k.name, k.scopes]));
+    expect(byName['otel-collector (harborline-prod)']).toEqual(['ingest']);
+    expect(byName['synthetics probe (eu-west)']).toEqual(['ingest', 'cloud']);
+    expect(byName['grafana (read)']).toEqual(['ingest', 'read']);
+
+    await rejects(
+      call(router, 'POST', `/projects/api-keys/${PROJECT_ID}`, { name: 'x', scopes: ['admin'] }),
+      400,
+    );
+    const created = await call<Key>(router, 'POST', `/projects/api-keys/${PROJECT_ID}`, {
+      name: 'cloud probe',
+      scopes: ['read', 'cloud'],
+    });
+    expect(created.scopes).toEqual(['ingest', 'cloud', 'read']);
+    // Synthetics destinations mint one on the Site, through the control plane.
+    const viaSite = await call<Key>(
+      router,
+      'POST',
+      `/sites/${DEMO_SITE_ID}/api/v1/projects/api-keys/${PROJECT_ID}`,
+      { name: 'synthetics probes (eu)', scopes: [] },
+    );
+    expect(viaSite.scopes).toEqual(['ingest']);
+
+    await call(router, 'PUT', `/projects/api-keys/${PROJECT_ID}/${created.id}`, {
+      scopes: ['cloud'],
+    });
+    const after = await call<{ apiKeys: Key[] }>(router, 'GET', `/projects/api-keys/${PROJECT_ID}`);
+    expect(after.apiKeys.find((k) => k.id === created.id)?.scopes).toEqual(['ingest', 'cloud']);
+    const verify = await call<{ scopes?: string[] }>(
+      router,
+      'POST',
+      `/projects/api-keys/${PROJECT_ID}/verify`,
+      { token: created.token },
+    );
+    expect(verify.scopes).toEqual(['ingest', 'cloud']);
+    const log = await call<AuditPage>(router, 'GET', `/projects/${PROJECT_ID}/audit-logs?limit=1`);
+    expect(log.auditLogs[0].message).toMatch(
+      /^API key scopes changed: cloud probe \(obz_demo_\w+\.\.\.\): ingest cloud read -> ingest cloud$/,
+    );
+  });
+
+  it('MFA setup needs a recent sign-in; resetting your own MFA signs you out', async () => {
+    await call(router, 'POST', `/users/${DEMO_USER_ID}/reset-mfa`);
+    expect(isSignedOut()).toBe(true);
+    // No recent sign-in in this session: sign in again first.
+    await expect(call(router, 'POST', '/users/mfa/setup')).rejects.toMatchObject({
+      status: 403,
+      message: 'sign out and sign in again to set up two-factor authentication',
+    });
+    const signIn = await call<SignInResponse>(router, 'POST', '/users/signin', {
+      email: 'alex.rivera@harborline.example.com',
+      password: 'Xk3m9qrt7wze-42',
+    });
+    expect(signIn).toMatchObject({ mfaSetupRequired: true });
+    await call(router, 'POST', '/users/mfa/login-setup', { mfaToken: signIn.mfaToken });
+    await call(router, 'POST', '/users/mfa/login-enable', {
+      mfaToken: signIn.mfaToken,
+      code: '301744',
+    });
+    expect(isSignedOut()).toBe(false);
+    expect(isFreshSignIn()).toBe(true);
+    await expect(call(router, 'POST', '/users/mfa/setup')).rejects.toMatchObject({
+      status: 400,
+      message: 'MFA is already enabled',
+    });
+    startSession(Date.now() - 11 * 60_000);
+    expect(isFreshSignIn()).toBe(false);
   });
 });
 

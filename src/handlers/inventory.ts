@@ -301,7 +301,7 @@ function connectionFrom(
   if (!scanTypes.length) bad('pick at least one scan type');
   const unknown = scanTypes.find((use) => !['inventory', 'cost', 'posture'].includes(use));
   if (unknown) bad(`unknown use "${unknown}"`);
-  const cost = scanTypes.includes('cost') ? costFrom(request.cost) : undefined;
+  const cost = scanTypes.includes('cost') ? costFrom(request.cost, request.provider) : undefined;
   const posture = scanTypes.includes('posture') ? postureFrom(request.posture) : undefined;
   const scopeId = (request.scopeId ?? '').trim();
   let identity = (request.identity ?? '').trim();
@@ -392,7 +392,7 @@ function connectionFrom(
 }
 
 /** Validates the cost use's choices like the control plane's costSettingsFrom. */
-function costFrom(settings?: CostSettings): CostSettings {
+function costFrom(settings?: CostSettings, provider?: string): CostSettings {
   if (!settings) return bad('the cost use needs its settings');
   if (!['auto', 'export', 'api'].includes(settings.source)) {
     bad('the cost source is auto, export or api');
@@ -405,11 +405,18 @@ function costFrom(settings?: CostSettings): CostSettings {
   }
   const hours = settings.refreshHours || 12;
   if (hours < 6 || hours > 24) bad('cost refreshes every 6 to 24 hours');
+  let exported = settings.source === 'api' ? undefined : settings.export;
+  if (exported && provider === 'aws' && exported.bucket?.trim()) {
+    // The role reads the bucket under the prefix only (v1.2.5): none would grant all of it.
+    const prefix = (exported.prefix ?? '').trim().replace(/^\/+|\/+$/g, '');
+    if (!prefix) bad('the export prefix is required with a bucket: read access is limited to it');
+    exported = { ...exported, bucket: exported.bucket.trim(), prefix };
+  }
   return {
     source: settings.source,
     scope: settings.scope,
     viaConnectionId: settings.scope === 'via' ? settings.viaConnectionId : undefined,
-    export: settings.source === 'api' ? undefined : settings.export,
+    export: exported,
     refreshHours: hours,
     trackedTags: costSettings.get().trackedTags,
   };

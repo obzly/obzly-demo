@@ -2,7 +2,7 @@
 // rules...) plus a real entry for each change the visitor makes in the
 // admin, organization and AI areas. Other areas may call recordAudit too.
 import type { AuditLog } from '../../entity/audit-logs';
-import { hashString, mix, rng } from '../lib/rng';
+import { hashString, hex, mix, rng } from '../lib/rng';
 import { collection, newId } from '../store';
 import {
   DEMO_USER_ID,
@@ -11,7 +11,9 @@ import {
   STAGING_PROJECT_ID,
   STAGING_PROJECT_NAME,
 } from '../world';
+import { mcpCalls } from './mcpActivity';
 import { DAY, HOUR, MINUTE, PEOPLE, PERSON, type When, ago, isoOf, resolveWhen } from './people';
+import { DEMO_SITE_ID } from './site';
 
 export interface AuditRecord {
   id: string;
@@ -19,7 +21,13 @@ export interface AuditRecord {
   projectId?: string;
   message: string;
   at: When;
+  /** MCP entries (v1.2.5): the access token or connected app, and category 'mcp'. */
+  tokenId?: string;
+  category?: 'mcp';
 }
+
+/** A row of the audit log API; tokenId and category are v1.2.5's. */
+type AuditRow = AuditLog & { tokenId?: string | null; category?: 'mcp' | null };
 
 const seedEntry = (
   key: string,
@@ -28,6 +36,9 @@ const seedEntry = (
   userId?: string,
   projectId?: string,
 ): AuditRecord => ({ id: `seed-${hashString(key).toString(16)}`, at, message, userId, projectId });
+
+/** A seeded API key's prefix (admin.ts's keySeed). */
+const keyPrefix = (key: string) => `obz_demo_${hex(hashString(key), 4)}...`;
 
 function seedHistory(): AuditRecord[] {
   const P = PERSON;
@@ -93,6 +104,40 @@ function seedHistory(): AuditRecord[] {
     [1 * DAY + 9 * HOUR, 'AI budget created: LLM apps daily', P.priya.id, prod],
     [1 * DAY + 4 * HOUR, 'Alert rule created: Support assistant LLM errors > 5%', P.priya.id, prod],
     [20 * HOUR, 'Project updated: Harborline Staging', P.alex.id, stg],
+    // v1.2.5: API key scopes and MCP token scope.
+    [
+      8 * DAY + 22 * HOUR,
+      `API key scopes changed: otel-collector (harborline-prod) (${keyPrefix('prod-collector')}): ingest cloud -> ingest`,
+      P.daniel.id,
+      prod,
+    ],
+    [
+      8 * DAY + 22 * HOUR - 5 * MINUTE,
+      `API key scopes changed: batch-01 nightly export (${keyPrefix('batch-export')}): ingest cloud -> ingest`,
+      P.daniel.id,
+      prod,
+    ],
+    [
+      8 * DAY + 21 * HOUR,
+      `API key created: grafana (read) (${keyPrefix('grafana-read')}), scopes: ingest read`,
+      P.priya.id,
+      prod,
+    ],
+    [
+      8 * DAY + 4 * HOUR,
+      `Access token scope changed: Claude Code MCP (laptop) (obz_demo_pat_${hex(hashString('claude-code'), 6)}...), all sites, 1 projects, toolsets core, dashboards, correlation`,
+      DEMO_USER_ID,
+    ],
+    [
+      6 * DAY + 2 * HOUR,
+      `Access token created: Cursor (obz_demo_pat_${hex(hashString('priya-cursor'), 6)}...), read-only, all sites, 1 projects, toolsets core, ai_usage`,
+      P.priya.id,
+    ],
+    [
+      26 * HOUR,
+      `Access token created: Cursor (cloud cost review) (obz_demo_pat_${hex(hashString('cursor-cost'), 6)}...), read-only, sites ${DEMO_SITE_ID}, all projects, toolsets core, cost, posture`,
+      DEMO_USER_ID,
+    ],
     [7 * HOUR, 'Dashboard updated: Checkout health', P.marcus.id, prod],
     [
       3 * HOUR,
@@ -186,6 +231,9 @@ export interface AuditQuery {
   action?: string;
   sortBy?: string;
   sortOrder?: string;
+  /** Global log only: 'mcp' for MCP activity; tokenId for one token's or app's. */
+  category?: string;
+  tokenId?: string;
 }
 
 export const auditQueryFrom = (query: URLSearchParams): AuditQuery => ({
@@ -196,7 +244,20 @@ export const auditQueryFrom = (query: URLSearchParams): AuditQuery => ({
   action: query.get('action') ?? undefined,
   sortBy: query.get('sortBy') ?? undefined,
   sortOrder: query.get('sortOrder') ?? undefined,
+  category: query.get('category')?.trim() || undefined,
+  tokenId: query.get('tokenId')?.trim() || undefined,
 });
+
+/** The audited MCP calls as audit records (they carry no project). */
+const mcpRecords = (now: number): AuditRecord[] =>
+  mcpCalls(now).map((call) => ({
+    id: call.id,
+    userId: call.userId,
+    message: call.message,
+    at: call.at,
+    tokenId: call.tokenId,
+    category: 'mcp',
+  }));
 
 export interface AuditDirectory {
   user: (id: string) => { name: string; email: string } | undefined;
@@ -218,12 +279,14 @@ export function queryAudit(
   const before = q.beforeDate ? Date.parse(q.beforeDate) : undefined;
   const userNeedle = q.user?.trim().toLowerCase();
   const actionNeedle = q.action?.trim().toLowerCase();
-  const rows: AuditLog[] = [];
+  const rows: AuditRow[] = [];
   // Insertion order breaks ties between entries written in the same millisecond.
   const order = new Map<string, number>();
-  for (const record of [...seedRecords(), ...auditLog.all()]) {
+  for (const record of [...seedRecords(), ...mcpRecords(now), ...auditLog.all()]) {
     order.set(record.id, order.size);
     if (!scope(record)) continue;
+    if (q.category && record.category !== q.category) continue;
+    if (q.tokenId && record.tokenId !== q.tokenId) continue;
     const at = resolveWhen(record.at, now);
     if (before !== undefined && Number.isFinite(before) && at >= before) continue;
     const user = record.userId ? directory.user(record.userId) : undefined;
@@ -243,6 +306,8 @@ export function queryAudit(
       projectName: record.projectId
         ? (directory.project(record.projectId) ?? defaultProjects[record.projectId])
         : undefined,
+      tokenId: record.tokenId ?? null,
+      category: record.category ?? null,
     });
   }
   const desc = q.sortOrder !== 'asc';

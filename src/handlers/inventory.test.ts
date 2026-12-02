@@ -396,4 +396,37 @@ describe('cloud connections', () => {
     await call('DELETE', `/cloud-connections/${created.id}`);
     expect(await call<CloudConnection[]>('GET', '/cloud-connections')).toHaveLength(2);
   });
+
+  it('needs the export prefix with an AWS export bucket (v1.2.5)', async () => {
+    const [aws] = await call<CloudConnection[]>('GET', '/cloud-connections');
+    const request = (prefix: string) => ({
+      name: 'Harborline billing (AWS)',
+      provider: 'aws',
+      scope: 'account',
+      scopeId: '210987654321',
+      access: 'role',
+      identity: 'arn:aws:iam::210987654321:role/obzly-readonly',
+      externalId: '',
+      tenantId: '',
+      probeId: aws.probe.id,
+      destinationId: aws.destination.id,
+      scanTypes: ['cost'],
+      cost: {
+        source: 'export',
+        scope: 'account',
+        refreshHours: 12,
+        export: { bucket: 'harborline-billing-exports', region: 'eu-west-1', prefix },
+      },
+      regions: ['eu-west-1'],
+      resourceTypes: [],
+      intervalSeconds: 14_400,
+      healthIntervalSeconds: 900,
+    });
+    await expect(call('POST', '/cloud-connections', request('//'))).rejects.toMatchObject({
+      status: 400,
+      message: 'the export prefix is required with a bucket: read access is limited to it',
+    });
+    const created = await call<CloudConnection>('POST', '/cloud-connections', request('/focus/'));
+    expect(created.cost?.export).toMatchObject({ prefix: 'focus' });
+  });
 });
