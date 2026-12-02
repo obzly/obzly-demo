@@ -5,6 +5,7 @@ import { mountDemoBanner } from './DemoBanner';
 import { buildRouter } from './handlers';
 import { json } from './lib/http';
 import { DemoError, type DemoRequest } from './router';
+import { isSignedOut } from './seed/session';
 import { prefillSignIn } from './signInPrefill';
 import { resetDemo } from './store';
 
@@ -25,6 +26,14 @@ async function readBody(init: RequestInit | undefined, request: Request | undefi
   }
 }
 
+function hasToken(init: RequestInit | undefined, request: Request | undefined): boolean {
+  try {
+    return !!new Headers(init?.headers ?? request?.headers).get('Authorization');
+  } catch {
+    return false;
+  }
+}
+
 async function demoFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const request = input instanceof Request ? input : undefined;
   const url = new URL(request ? request.url : String(input), window.location.href);
@@ -33,6 +42,11 @@ async function demoFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
 
   const method = (init?.method ?? request?.method ?? 'GET').toUpperCase();
   const path = match[2] ?? '/';
+  // Every session was ended (resetting your own MFA): the old token is refused,
+  // and the app goes back to sign-in. Sign-in calls carry no token.
+  if (isSignedOut() && path !== '/users/logout' && hasToken(init, request)) {
+    return json({ error: 'invalid or expired token' }, 401);
+  }
   const route = router.match(method, path);
   if (!route) {
     console.info(`[demo] no handler for ${method} ${path}`);

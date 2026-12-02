@@ -58,8 +58,26 @@ export function validateSql(sql: string): string {
   if (/\b(read_\w+|glob|parquet_scan|sniff_csv)\s*\(/i.test(outsideStrings)) {
     throw new DemoError(400, 'invalid query: reading files is not allowed');
   }
+  // Like the Site's parse-tree check (v1.2.5): settings and catalog functions are
+  // refused, and catalog views (plain table names) can't be read.
+  const fn = BLOCKED_FUNCTIONS.exec(outsideStrings);
+  if (fn) throw new DemoError(400, `invalid query: query calls a disallowed function "${fn[1]}"`);
+  const catalog = CATALOG_VIEWS.exec(outsideStrings);
+  if (catalog) {
+    throw new DemoError(
+      400,
+      `invalid query: query reads "${catalog[1].replace(/\s+/g, '')}": only table logs can be queried`,
+    );
+  }
   return stripped;
 }
+
+/** segments.blockedFunctionNames (file readers are refused above). */
+const BLOCKED_FUNCTIONS =
+  /(?:^|[^\w"])"?(duckdb_\w+|pragma_\w+|current_setting|which_secret|getenv|query|query_table|json_execute_serialized_sql)"?\s*\(/i;
+/** Catalog views a SELECT could read instead of the logs table (the Site allows only logs). */
+const CATALOG_VIEWS =
+  /\b(?:from|join)\s+("?(?:information_schema|pg_catalog)"?\s*\.\s*"?\w+"?|"?(?:duckdb_\w+|pg_\w+|sqlite_\w+)"?)(?!\s*\()/i;
 
 /** The backend's MaxSQLQueryLength for SQL saved in a panel or an alert rule. */
 export const MAX_SAVED_SQL_LENGTH = 10_000;
@@ -114,8 +132,27 @@ async function prepareTable(conn: Conn, db: Db, projectId: string, from: number,
   loadedKey = key;
 }
 
-export const toCell = (value: unknown, isTime: boolean): unknown => {
+/**
+ * A DECIMAL as the Site returns it since v1.2.5: a number. Arrow hands the
+ * unscaled integer (12.34 in DECIMAL(10,2) is 1234), so place the point by scale.
+ */
+export function decimalValue(value: unknown, scale: number): number {
+  const digits = String(value);
+  const negative = digits.startsWith('-');
+  const unsigned = (negative ? digits.slice(1) : digits).padStart(scale + 1, '0');
+  const text = scale > 0 ? `${unsigned.slice(0, -scale)}.${unsigned.slice(-scale)}` : unsigned;
+  return Number(`${negative ? '-' : ''}${text}`);
+}
+
+/** Arrow's Decimal type: { typeId: 7, scale }. */
+const decimalScale = (type: unknown): number | undefined => {
+  const t = type as { typeId?: number; scale?: number } | null;
+  return t && t.typeId === 7 && typeof t.scale === 'number' ? t.scale : undefined;
+};
+
+export const toCell = (value: unknown, isTime: boolean, scale?: number): unknown => {
   if (value === null || value === undefined) return null;
+  if (scale !== undefined) return decimalValue(value, scale);
   if (typeof value === 'bigint') {
     const n = Number(value);
     if (isTime) return new Date(Math.abs(n) > 1e14 ? n / 1e6 : n).toISOString();
@@ -165,11 +202,12 @@ export function runSql(projectId: string, sql: string, from: number, to: number)
     }
     const fields = table.schema.fields;
     const timeColumns = fields.map((field) => /timestamp|date/i.test(String(field.type)));
+    const scales = fields.map((field) => decimalScale(field.type));
     const count = Math.min(table.numRows, MAX_RESULT_ROWS);
     const columns = fields.map((field) => table.getChild(field.name));
     const rows: unknown[][] = [];
     for (let i = 0; i < count; i++) {
-      rows.push(columns.map((column, c) => toCell(column?.get(i), timeColumns[c])));
+      rows.push(columns.map((column, c) => toCell(column?.get(i), timeColumns[c], scales[c])));
     }
     return {
       columns: fields.map((field) => field.name),

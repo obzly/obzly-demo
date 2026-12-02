@@ -20,6 +20,13 @@ import { hashString, hex } from '../lib/rng';
 import { DemoError, type Router, notInDemo } from '../router';
 import { type AuditDirectory, auditQueryFrom, queryAudit, recordAudit } from '../seed/audit';
 import {
+  ACTIVITY_DAYS,
+  activityOf,
+  isKnownGrant,
+  lastCallAt,
+  recentCalls,
+} from '../seed/mcpActivity';
+import {
   DAY,
   HOUR,
   MINUTE,
@@ -30,6 +37,8 @@ import {
   isoOf,
   resolveWhen,
 } from '../seed/people';
+import { endSessions, isFreshSignIn, startSession } from '../seed/session';
+import { DEMO_SITE_ID } from '../seed/site';
 import { type UserRecord, users } from '../seed/users';
 import { collection, newId } from '../store';
 import { DEMO_TOKEN, DEMO_USER_ID, PROJECT_ID, STAGING_PROJECT_ID } from '../world';
@@ -215,6 +224,13 @@ function projectRole(value: unknown): ProjectRoleName {
 // API keys
 // ---------------------------------------------------------------------------
 
+/**
+ * API key scopes (v1.2.5): every key ingests; "cloud" lets it post cloud cost,
+ * advice and posture data, "read" read its project's metrics and traces.
+ */
+const KEY_SCOPES = ['ingest', 'cloud', 'read'] as const;
+type KeyScope = (typeof KEY_SCOPES)[number];
+
 interface ApiKeyRecord {
   id: string;
   name: string;
@@ -223,6 +239,19 @@ interface ApiKeyRecord {
   status: 'ACTIVE' | 'DISABLED';
   createdAt: When;
   lastUsedAt: When | null;
+  /** Absent on keys saved before scopes existed: they keep cloud, like the Site's migration. */
+  scopes?: KeyScope[];
+}
+
+/** A key's scopes in display order; one from before scopes existed has ingest and cloud. */
+const keyScopes = (k: ApiKeyRecord): KeyScope[] => k.scopes ?? ['ingest', 'cloud'];
+
+/** api_keys.NormalizeScopes: known scopes only, ingest always, in display order. */
+function normalizeKeyScopes(requested: unknown): KeyScope[] {
+  const list = Array.isArray(requested) ? requested.map(String) : [];
+  const unknown = list.find((scope) => !KEY_SCOPES.includes(scope as KeyScope));
+  if (unknown !== undefined) throw new DemoError(400, `unknown API key scope "${unknown}"`);
+  return KEY_SCOPES.filter((scope) => scope === 'ingest' || list.includes(scope));
 }
 
 const keySeed = (
@@ -232,6 +261,7 @@ const keySeed = (
   status: ApiKeyRecord['status'],
   createdAgo: number,
   usedAgo: number | null,
+  scopes: KeyScope[],
 ): ApiKeyRecord => ({
   id: `key-${hashString(key).toString(16)}`,
   name,
@@ -240,6 +270,7 @@ const keySeed = (
   status,
   createdAt: ago(createdAgo),
   lastUsedAt: usedAgo === null ? null : ago(usedAgo),
+  scopes,
 });
 
 const apiKeys = collection<ApiKeyRecord>('apiKeys', () => [
@@ -250,10 +281,25 @@ const apiKeys = collection<ApiKeyRecord>('apiKeys', () => [
     'ACTIVE',
     95 * DAY,
     2 * MINUTE,
+    ['ingest'],
   ),
-  keySeed('batch-export', PROJECT_ID, 'batch-01 nightly export', 'ACTIVE', 12 * DAY, 22 * HOUR),
-  keySeed('probe', PROJECT_ID, 'synthetics probe (eu-west)', 'ACTIVE', 30 * DAY, MINUTE),
-  keySeed('legacy-fluentbit', PROJECT_ID, 'legacy fluent-bit', 'DISABLED', 90 * DAY, 41 * DAY),
+  keySeed('batch-export', PROJECT_ID, 'batch-01 nightly export', 'ACTIVE', 12 * DAY, 22 * HOUR, [
+    'ingest',
+  ]),
+  // The key the AWS cloud connection's probes post cost and posture data with.
+  keySeed('probe', PROJECT_ID, 'synthetics probe (eu-west)', 'ACTIVE', 30 * DAY, MINUTE, [
+    'ingest',
+    'cloud',
+  ]),
+  // Grafana's Prometheus and Jaeger data sources read with it.
+  keySeed('grafana-read', PROJECT_ID, 'grafana (read)', 'ACTIVE', 8 * DAY + 21 * HOUR, MINUTE, [
+    'ingest',
+    'read',
+  ]),
+  keySeed('legacy-fluentbit', PROJECT_ID, 'legacy fluent-bit', 'DISABLED', 90 * DAY, 41 * DAY, [
+    'ingest',
+    'cloud',
+  ]),
   keySeed(
     'staging-collector',
     STAGING_PROJECT_ID,
@@ -261,6 +307,7 @@ const apiKeys = collection<ApiKeyRecord>('apiKeys', () => [
     'ACTIVE',
     2 * DAY,
     4 * MINUTE,
+    ['ingest'],
   ),
 ]);
 
@@ -271,6 +318,7 @@ const toApiKey = (k: ApiKeyRecord, now = Date.now()) =>
     projectId: k.projectId,
     tokenPrefix: k.tokenPrefix,
     status: k.status,
+    scopes: keyScopes(k),
     createdAt: isoOf(k.createdAt, now),
     lastUsedAt: k.lastUsedAt === null ? null : isoOf(k.lastUsedAt, now),
   }) as unknown as ApiKey;
@@ -285,6 +333,114 @@ function requireKey(projectId: string, id: string) {
 // Access tokens, OAuth apps, MFA, SSO, plans
 // ---------------------------------------------------------------------------
 
+/** What a token or connected app may reach over MCP (v1.2.5); empty sites or projects mean all. */
+interface TokenScope {
+  sites: string[];
+  projects: string[];
+  toolsets: string[];
+}
+
+/** access_tokens.Toolsets: core is always on, write comes with write access. */
+const TOOLSETS = [
+  {
+    name: 'core',
+    title: 'Core',
+    description:
+      'Sites and projects, logs (search, SQL, context, patterns and overviews), traces, metrics, alerts and silences, data source health, long-running query results and whoami. Always on.',
+  },
+  {
+    name: 'dashboards',
+    title: 'Dashboards',
+    description:
+      'Read dashboards, query their panels, and list and run saved queries (dashboard panels).',
+  },
+  {
+    name: 'correlation',
+    title: 'Incidents',
+    description: 'Correlated sessions and their impact (error logs and spans per service).',
+  },
+  { name: 'synthetics', title: 'Synthetics', description: 'Synthetic monitors and their status.' },
+  {
+    name: 'inventory',
+    title: 'Infrastructure',
+    description: 'The infrastructure inventory: assets, health and changes.',
+  },
+  {
+    name: 'cost',
+    title: 'Cloud cost',
+    description: 'Cost summary, explorer, anomalies, budgets and recommendations.',
+  },
+  {
+    name: 'posture',
+    title: 'Cloud posture',
+    description: 'Posture scores, findings and coverage.',
+  },
+  { name: 'ai_usage', title: 'AI usage', description: 'AI usage and AI budgets.' },
+  {
+    name: 'web_analytics',
+    title: 'Web analytics',
+    description: 'Web analytics reports from access logs.',
+  },
+  {
+    name: 'write',
+    title: 'Changes',
+    description:
+      'Create and end alert silences, create dashboards and add panels. Needs write access, which is chosen when the token is created.',
+  },
+];
+
+/** Tokens and grants from before toolsets existed have every toolset. */
+const ALL_TOOLS: TokenScope = { sites: [], projects: [], toolsets: ['all'] };
+
+const SITE_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const invalidScope = (detail: string): never => {
+  throw new DemoError(400, `invalid token scope: ${detail}`);
+};
+
+/** access_tokens.NewScope: core always, write exactly when write access is granted. */
+function newTokenScope(body: Partial<TokenScope>, write: boolean): TokenScope {
+  const scope: TokenScope = { sites: [], projects: [], toolsets: ['core'] };
+  for (const raw of body.sites ?? []) {
+    const site = String(raw).trim();
+    if (!SITE_ID.test(site)) invalidScope(`"${site}" is not a site id`);
+    if (!scope.sites.includes(site)) scope.sites.push(site);
+  }
+  for (const raw of body.projects ?? []) {
+    const project = String(raw).trim().toLowerCase();
+    if (!UUID.test(project)) invalidScope(`"${raw}" is not a project id`);
+    if (!scope.projects.includes(project)) scope.projects.push(project);
+  }
+  if (scope.sites.length > 50 || scope.projects.length > 100)
+    invalidScope('at most 50 sites and 100 projects');
+  for (const raw of body.toolsets ?? []) {
+    const name = String(raw).trim();
+    if (!TOOLSETS.some((toolset) => toolset.name === name))
+      invalidScope(`unknown toolset "${name}"`);
+    if (name !== 'write' && !scope.toolsets.includes(name)) scope.toolsets.push(name);
+  }
+  if (write) scope.toolsets.push('write');
+  return scope;
+}
+
+/** TokenScope.Describe, for audit entries. */
+const describeScope = (s: TokenScope) =>
+  `${s.sites.length ? `sites ${s.sites.join(', ')}` : 'all sites'}, ${
+    s.projects.length ? `${s.projects.length} projects` : 'all projects'
+  }, toolsets ${s.toolsets.join(', ')}`;
+
+const WRITE_NOT_GRANTED =
+  'changes (the write toolset) need write access, which is chosen when a token is created - create a new token for it';
+
+/** requireMFAIfEnabled: the authenticator code with MFA on (any 6 digits in the demo). */
+function requireTokenMfa(code: unknown, action: string) {
+  if (!users.get(DEMO_USER_ID)?.mfaEnabled) return;
+  const value = typeof code === 'string' ? code.trim() : '';
+  if (!value) throw new DemoError(400, `MFA code required to ${action}`);
+  if (!/^\d{6}$/.test(value)) throw new DemoError(400, 'invalid MFA code');
+}
+
 interface AccessTokenRecord {
   id: string;
   userId: string;
@@ -295,6 +451,8 @@ interface AccessTokenRecord {
   /** Valid for this long after createdAt, ms. */
   validFor: number;
   lastUsedAt: When | null;
+  /** Absent on tokens saved before v1.2.5: every tool, like the Site's. */
+  scope?: TokenScope;
 }
 
 const tokenSeed = (
@@ -304,6 +462,7 @@ const tokenSeed = (
   days: number,
   usedAgo: number | null,
   write = false,
+  scope?: TokenScope,
 ): AccessTokenRecord => ({
   id: `pat-${hashString(key).toString(16)}`,
   userId: DEMO_USER_ID,
@@ -313,6 +472,7 @@ const tokenSeed = (
   createdAt: ago(createdAgo),
   validFor: days * DAY,
   lastUsedAt: usedAgo === null ? null : ago(usedAgo),
+  scope,
 });
 
 /**
@@ -322,19 +482,47 @@ const tokenSeed = (
 const MCP_WRITE_ENABLED: boolean = false;
 
 const accessTokens = collection<AccessTokenRecord>('accessTokens', () => [
-  tokenSeed('claude-code', 'Claude Code MCP (laptop)', 21 * DAY, 90, 35 * MINUTE),
+  // Narrowed after the upgrade to the shop project and three toolsets.
+  tokenSeed('claude-code', 'Claude Code MCP (laptop)', 21 * DAY, 90, 35 * MINUTE, false, {
+    sites: [],
+    projects: [PROJECT_ID],
+    toolsets: ['core', 'dashboards', 'correlation'],
+  }),
+  // From before toolsets existed: keeps every tool.
   tokenSeed('ci-runbooks', 'Runbook automation', 48 * DAY, 365, 3 * HOUR, true),
+  tokenSeed('cursor-cost', 'Cursor (cloud cost review)', 26 * HOUR, 30, null, false, {
+    sites: [DEMO_SITE_ID],
+    projects: [],
+    toolsets: ['core', 'cost', 'posture'],
+  }),
 ]);
 
-const toAccessToken = (t: AccessTokenRecord, now = Date.now()): AccessToken => ({
-  id: t.id,
-  name: t.name,
-  tokenPrefix: t.tokenPrefix,
-  scopes: t.scopes,
-  createdAt: isoOf(t.createdAt, now),
-  expiresAt: new Date(resolveWhen(t.createdAt, now) + t.validFor).toISOString(),
-  lastUsedAt: t.lastUsedAt === null ? null : isoOf(t.lastUsedAt, now),
-});
+/** The later of a record's last use and its newest audited MCP call. */
+function lastUse(stored: When | null, id: string, now: number): string | null {
+  const times = [stored === null ? undefined : resolveWhen(stored, now), lastCallAt(id, now)];
+  const latest = Math.max(...times.filter((t): t is number => t !== undefined));
+  return Number.isFinite(latest) ? new Date(latest).toISOString() : null;
+}
+
+/** An access token as the API lists it; activity (calls over 30 days) only in the list. */
+const toAccessToken = (t: AccessTokenRecord, now = Date.now(), withActivity = false) =>
+  ({
+    id: t.id,
+    name: t.name,
+    tokenPrefix: t.tokenPrefix,
+    scopes: t.scopes,
+    createdAt: isoOf(t.createdAt, now),
+    expiresAt: new Date(resolveWhen(t.createdAt, now) + t.validFor).toISOString(),
+    lastUsedAt: lastUse(t.lastUsedAt, t.id, now),
+    scope: t.scope ?? ALL_TOOLS,
+    ...(withActivity ? { activity: activityOf(t.id, now) } : {}),
+  }) as unknown as AccessToken;
+
+function requireAccessToken(id: string) {
+  const token = accessTokens.get(id);
+  if (!token || token.userId !== DEMO_USER_ID) throw new DemoError(404, 'access token not found');
+  return token;
+}
 
 interface OAuthAppRecord {
   id: string;
@@ -344,6 +532,8 @@ interface OAuthAppRecord {
   /** ms from now (positive: future). */
   expiresIn: number;
   scopes?: string[];
+  /** Absent on grants from before v1.2.5: every tool. */
+  scope?: TokenScope;
 }
 
 const oauthApps = collection<OAuthAppRecord>('oauthApps', () => [
@@ -361,6 +551,7 @@ const oauthApps = collection<OAuthAppRecord>('oauthApps', () => [
     clientId: 'demo-client-harborline-ops-bot',
     lastUsedAt: ago(2 * DAY + 4 * HOUR),
     expiresIn: 18 * DAY,
+    scope: { sites: [], projects: [PROJECT_ID], toolsets: ['core', 'synthetics', 'inventory'] },
   },
 ]);
 
@@ -686,8 +877,12 @@ function registerUsers(r: Router) {
   });
   r.post('/users/:userId/reset-mfa', (req) => {
     const user = requireUser(req.params.userId);
+    if (!user.mfaEnabled) throw new DemoError(400, 'MFA is not enabled on this account');
     users.update(user.id, { mfaEnabled: false });
-    recordAudit(`MFA reset for ${user.email}`);
+    recordAudit(`MFA reset for ${user.email} by admin`);
+    // An MFA reset signs the user out everywhere (v1.2.5): resetting your own
+    // ends this session too, and the next sign-in sets MFA up again.
+    if (user.id === DEMO_USER_ID) endSessions();
     return { message: 'MFA reset' };
   });
 }
@@ -707,7 +902,13 @@ function registerIdentity(r: Router) {
   r.post('/oauth/authorize/decision', () => notInDemo('Authorizing an OAuth app'));
 
   // --- MFA -----------------------------------------------------------------
-  r.post('/users/mfa/setup', () => mfaSetup());
+  // Enrolling from a signed-in session needs a sign-in from the last 10 minutes.
+  r.post('/users/mfa/setup', () => {
+    if (users.get(DEMO_USER_ID)?.mfaEnabled) throw new DemoError(400, 'MFA is already enabled');
+    if (!isFreshSignIn())
+      throw new DemoError(403, 'sign out and sign in again to set up two-factor authentication');
+    return mfaSetup();
+  });
   r.post('/users/mfa/enable', (req) => {
     requireCode(req.body);
     users.update(DEMO_USER_ID, { mfaEnabled: true });
@@ -730,10 +931,12 @@ function registerIdentity(r: Router) {
     requireCode(req.body);
     users.update(DEMO_USER_ID, { mfaEnabled: true });
     recordAudit('MFA enabled');
+    startSession();
     return { token: DEMO_TOKEN, userId: DEMO_USER_ID, email: currentUser().email };
   });
   r.post('/users/mfa/login-verify', (req) => {
     requireCode(req.body);
+    startSession();
     return { token: DEMO_TOKEN, userId: DEMO_USER_ID, email: currentUser().email };
   });
 
@@ -744,20 +947,31 @@ function registerIdentity(r: Router) {
       accessTokens: accessTokens
         .find((t) => t.userId === DEMO_USER_ID)
         .sort((a, b) => resolveWhen(b.createdAt, now) - resolveWhen(a.createdAt, now))
-        .map((t) => toAccessToken(t, now)),
+        .map((t) => toAccessToken(t, now, true)),
       writeAvailable: MCP_WRITE_ENABLED,
+      toolsets: TOOLSETS,
+      activityDays: ACTIVITY_DAYS,
     };
   });
   r.post('/access-tokens', (req) => {
-    const body = (req.body ?? {}) as { name?: string; expiresInDays?: number; write?: boolean };
+    const body = (req.body ?? {}) as Partial<TokenScope> & {
+      name?: string;
+      expiresInDays?: number;
+      write?: boolean;
+      mfaCode?: string;
+    };
     const name = (body.name ?? '').trim();
     if (!name) throw new DemoError(400, 'name is required');
-    if (body.write && !MCP_WRITE_ENABLED)
-      throw new DemoError(400, 'write access for MCP is turned off on this server');
     if (![30, 90, 365].includes(Number(body.expiresInDays)))
       throw new DemoError(400, 'expiresInDays must be 30, 90 or 365');
+    if (body.write && !MCP_WRITE_ENABLED)
+      throw new DemoError(400, 'write access for MCP is turned off on this server');
+    requireTokenMfa(body.mfaCode, 'create an access token');
+    if ((body.toolsets ?? []).includes('write') && !body.write)
+      throw new DemoError(400, WRITE_NOT_GRANTED);
+    const scope = newTokenScope(body, !!body.write);
     if (accessTokens.find((t) => t.userId === DEMO_USER_ID).length >= 20)
-      throw new DemoError(400, 'You have the maximum of 20 access tokens');
+      throw new DemoError(400, 'at most 20 active access tokens per user - revoke one first');
     const token = fakeToken('pat');
     const now = Date.now();
     const record = accessTokens.insert({
@@ -770,13 +984,34 @@ function registerIdentity(r: Router) {
       createdAt: now,
       validFor: Number(body.expiresInDays) * DAY,
       lastUsedAt: null,
+      scope,
     });
-    recordAudit(`Access token created: ${name} (${record.tokenPrefix})`);
+    recordAudit(
+      `Access token created: ${name} (${record.tokenPrefix}), ${body.write ? 'read and write' : 'read-only'}, ${describeScope(scope)}`,
+    );
     return { token, accessToken: toAccessToken(record, now) };
   });
+  // Replaces a token's sites, projects and toolsets; write access stays as created.
+  r.patch('/access-tokens/:id', (req) => {
+    const token = requireAccessToken(req.params.id);
+    const body = (req.body ?? {}) as Partial<TokenScope> & { mfaCode?: string };
+    requireTokenMfa(body.mfaCode, 'create an access token');
+    const wantsWrite = (body.toolsets ?? []).includes('write');
+    if (wantsWrite && !token.scopes.includes('mcp:write'))
+      throw new DemoError(400, WRITE_NOT_GRANTED);
+    const scope = newTokenScope(body, wantsWrite);
+    const updated = accessTokens.update(token.id, { scope }) as AccessTokenRecord;
+    recordAudit(
+      `Access token scope changed: ${updated.name} (${updated.tokenPrefix}), ${describeScope(scope)}`,
+    );
+    return toAccessToken(updated);
+  });
+  // The newest 50 MCP calls made with one of the user's tokens or connected apps.
+  r.get('/access-tokens/:id/activity', (req) => ({
+    calls: recentCalls(DEMO_USER_ID, req.params.id),
+  }));
   r.delete('/access-tokens/:id', (req) => {
-    const token = accessTokens.get(req.params.id);
-    if (!token || token.userId !== DEMO_USER_ID) throw new DemoError(404, 'Access token not found');
+    const token = requireAccessToken(req.params.id);
     accessTokens.remove(token.id);
     recordAudit(`Access token revoked: ${token.id}`);
     return { message: 'Access token revoked' };
@@ -785,14 +1020,20 @@ function registerIdentity(r: Router) {
   // --- connected OAuth apps ------------------------------------------------------
   r.get('/oauth/connected-apps', () => {
     const now = Date.now();
-    const apps: OAuthConnectedApp[] = oauthApps.all().map((a) => ({
-      id: a.id,
-      clientName: a.clientName,
-      clientId: a.clientId,
-      lastUsedAt: isoOf(a.lastUsedAt, now),
-      expiresAt: new Date(now + a.expiresIn).toISOString(),
-      scopes: a.scopes ?? ['mcp:read'],
-    }));
+    const apps = oauthApps.all().map(
+      (a) =>
+        ({
+          id: a.id,
+          clientName: a.clientName,
+          clientId: a.clientId,
+          // Each refresh is a new access token, so an app in use was refreshed lately.
+          lastUsedAt: lastUse(a.lastUsedAt, a.id, now),
+          expiresAt: new Date(now + a.expiresIn).toISOString(),
+          scopes: a.scopes ?? ['mcp:read'],
+          scope: a.scope ?? ALL_TOOLS,
+          activity: activityOf(a.id, now),
+        }) as unknown as OAuthConnectedApp,
+    );
     return { apps };
   });
   r.delete('/oauth/connected-apps/:id', (req) => {
@@ -1032,8 +1273,10 @@ function registerProjectAdmin(r: Router) {
   });
   r.post('/projects/api-keys/:projectId', (req) => {
     const project = requireProject(req.params.projectId);
-    const name = String((req.body as { name?: string } | undefined)?.name ?? '').trim();
+    const body = (req.body ?? {}) as { name?: string; scopes?: unknown };
+    const name = String(body.name ?? '').trim();
     if (!name) throw new DemoError(400, 'name is required');
+    const scopes = normalizeKeyScopes(body.scopes);
     const token = fakeToken('');
     const record = apiKeys.insert({
       id: newId(),
@@ -1043,13 +1286,17 @@ function registerProjectAdmin(r: Router) {
       status: 'ACTIVE',
       createdAt: Date.now(),
       lastUsedAt: null,
+      scopes,
     });
-    recordAudit(`API key created: ${name} (${record.tokenPrefix})`, project.id);
+    recordAudit(
+      `API key created: ${name} (${record.tokenPrefix}), scopes: ${scopes.join(' ')}`,
+      project.id,
+    );
     return { ...toApiKey(record), token };
   });
   r.put('/projects/api-keys/:projectId/:apiKeyId', (req) => {
     const key = requireKey(req.params.projectId, req.params.apiKeyId);
-    const body = (req.body ?? {}) as { name?: string; status?: string };
+    const body = (req.body ?? {}) as { name?: string; status?: string; scopes?: unknown };
     const patch: Partial<ApiKeyRecord> = {};
     if (body.name !== undefined) {
       if (!body.name.trim()) throw new DemoError(400, 'name is required');
@@ -1060,8 +1307,17 @@ function registerProjectAdmin(r: Router) {
         throw new DemoError(400, 'status must be ACTIVE or DISABLED');
       patch.status = body.status;
     }
+    // Replaces the scopes when sent; ingest always stays.
+    if (body.scopes !== undefined && body.scopes !== null)
+      patch.scopes = normalizeKeyScopes(body.scopes);
+    const previous = keyScopes(key).join(' ');
     const updated = apiKeys.update(key.id, patch) as ApiKeyRecord;
     recordAudit(`API key updated: ${updated.name} (${updated.tokenPrefix})`, req.params.projectId);
+    if (keyScopes(updated).join(' ') !== previous)
+      recordAudit(
+        `API key scopes changed: ${updated.name} (${updated.tokenPrefix}): ${previous} -> ${keyScopes(updated).join(' ')}`,
+        req.params.projectId,
+      );
     return { message: 'API key updated successfully' };
   });
   r.delete('/projects/api-keys/:projectId/:apiKeyId', (req) => {
@@ -1089,14 +1345,23 @@ function registerProjectAdmin(r: Router) {
     const key = apiKeys
       .find((k) => k.projectId === req.params.projectId && k.status === 'ACTIVE')
       .find((k) => token.startsWith(k.tokenPrefix.replace(/\.\.\.$/, '')));
-    return key ? { isValid: true, apiKeyId: key.id } : { isValid: false };
+    return key ? { isValid: true, apiKeyId: key.id, scopes: keyScopes(key) } : { isValid: false };
   });
 }
 
 function registerAuditLogs(r: Router) {
-  r.get('/audit-logs/global', (req) =>
-    queryAudit(() => true, auditQueryFrom(req.query), auditDirectory),
-  );
+  // category=mcp: MCP tool calls, resource reads and writes; tokenId: one token's or app's.
+  r.get('/audit-logs/global', (req) => {
+    const query = auditQueryFrom(req.query);
+    if (
+      query.tokenId &&
+      !isKnownGrant(query.tokenId) &&
+      !accessTokens.get(query.tokenId) &&
+      !oauthApps.get(query.tokenId)
+    )
+      throw new DemoError(400, 'tokenId must be an access token or connected app id');
+    return queryAudit(() => true, query, auditDirectory);
+  });
   r.get('/audit-logs/users/:userId', (req) => {
     requireUser(req.params.userId);
     return queryAudit(
