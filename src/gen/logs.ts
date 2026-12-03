@@ -2,6 +2,7 @@
 // slot's logs come from a PRNG seeded by the slot index (and project), so any
 // range regenerates exactly the same rows.
 import { type Rng, hashString, hex, int, mix, pick, poisson, rng, weighted } from '../lib/rng';
+import { inSpans, parsingSpans } from '../seed/logParsing';
 import {
   BATCH_HOST,
   CLIENT_IPS,
@@ -17,6 +18,7 @@ import {
   traffic,
   workloadByService,
 } from '../world';
+import { messageFields, sortedJson } from './messageFields';
 
 export const SLOT_MS = 10_000;
 
@@ -139,6 +141,100 @@ const userId = (r: Rng) => `u_${int(r, 1000, 48000)}`;
 const sku = (r: Rng) => `SKU-${int(r, 10000, 10999)}`;
 const money = (r: Rng) => (int(r, 900, 24000) / 100).toFixed(2);
 const always = (w: number) => () => w;
+/** A payment's id in the payments service, 24 hex characters. */
+const purchaseId = (r: Rng) => hex(mix(r() * 1e9, 7), 24);
+
+/** Payment routing rules: the merchant accounts (MIDs) each may pick, by weight. */
+const ROUTING_RULES = [
+  {
+    rule: 'EU-cards',
+    region: 'eu',
+    mids: [
+      ['MID-204', 70],
+      ['MID-311', 30],
+    ],
+    weight: 60,
+  },
+  {
+    rule: 'UK-cards',
+    region: 'uk',
+    mids: [
+      ['MID-118', 80],
+      ['MID-204', 20],
+    ],
+    weight: 18,
+  },
+  { rule: 'wallets', region: 'eu', mids: [['MID-402', 100]], weight: 14 },
+  { rule: 'high-value-3ds', region: 'eu', mids: [['MID-311', 100]], weight: 8 },
+] as const;
+
+/**
+ * The payments service's routing decision: one JSON line (Spring Boot's
+ * logstash format), stored as the Site keeps a JSON message: keys sorted,
+ * indented. The decision's IDs are fields only with JSON parsing on.
+ */
+const routingMessage = (v: Record<string, string | number | boolean | object>) =>
+  sortedJson(
+    {
+      '@timestamp': v.timestamp,
+      '@version': '1',
+      level: 'INFO',
+      logger_name: 'com.harborline.payments.routing.RoutingService',
+      thread_name: v.thread,
+      message: 'routing decision',
+      event: 'routing.decision',
+      purchaseId: v.purchaseId,
+      customerTransactionId: v.customerTransactionId,
+      ruleName: v.ruleName,
+      eligibleMids: v.eligibleMids,
+      selectedMid: v.selectedMid,
+      amountMinor: v.amountMinor,
+      currency: v.currency,
+      routing: { region: v.region, fallback: v.fallback },
+    },
+    2,
+  );
+const ROUTING_PATTERN = routingMessage({
+  timestamp: '<*>',
+  thread: '<*>',
+  purchaseId: '<*>',
+  customerTransactionId: '<*>',
+  ruleName: '<*>',
+  eligibleMids: ['<*>'],
+  selectedMid: '<*>',
+  amountMinor: '<*>',
+  currency: '<*>',
+  region: '<*>',
+  fallback: '<*>',
+}).replace(/"<\*>"/g, '<*>');
+
+/** The project's maximum log size (Settings › Limits): 64 KB. */
+const MAX_LOG_BYTES = 64 * 1024;
+
+/**
+ * A supplier feed import dumps every rejected row into one line, far over the
+ * size limit. Since v1.2.6 the Site keeps it, cut to fit, and notes the
+ * original size in obzly_truncated_bytes (it was refused before).
+ */
+function feedRejectedMessage(seed: number): { message: string; originalBytes: number } {
+  const r = rng(seed);
+  const reasons = ['missing_price', 'unknown_category', 'image_url_404', 'negative_stock'];
+  const rows = int(r, 1900, 2600);
+  const head = `Supplier feed import from https://feeds.example.com/harborline/products.xml rejected ${rows} rows:`;
+  const parts: string[] = [head];
+  for (let i = 1; i <= rows; i++) {
+    parts.push(` row ${i}: sku=SKU-${int(r, 10000, 10999)} reason=${pick(r, reasons)};`);
+  }
+  const full = parts.join('');
+  // The log's attributes take part of the limit too.
+  return { message: full.slice(0, MAX_LOG_BYTES - 1200), originalBytes: full.length };
+}
+
+/** Handheld scanners whose clocks run ahead; the Site stamps their logs on arrival. */
+const DRIFTING_SCANNERS = [
+  ['HS-14', 2 * 3_600_000 + 17 * 60_000],
+  ['HS-09', 46 * 60_000],
+] as const;
 
 const TEMPLATES: Record<string, Template[]> = {
   'ingress-nginx': [
@@ -276,6 +372,19 @@ const TEMPLATES: Record<string, Template[]> = {
       },
     },
     {
+      id: 'checkout.fulfilment',
+      level: 'info',
+      pattern:
+        'Fulfilment requested orderId=<*> purchaseId=<*> warehouse=<*> carrier=<*> items=<*> shipping=<*>',
+      weight: (i) => 32 - 18 * i,
+      render: ({ r }) => {
+        const shipping = pick(r, ['standard', 'standard', '"next day"', '"click and collect"']);
+        return {
+          message: `Fulfilment requested orderId=${orderId(r)} purchaseId=${purchaseId(r)} warehouse=${pick(r, ['AMS-2', 'AMS-2', 'LEJ-1'])} carrier=${pick(r, ['postnl', 'dhl', 'dpd'])} items=${int(r, 1, 6)} shipping=${shipping}`,
+        };
+      },
+    },
+    {
       id: 'checkout.cart',
       level: 'debug',
       pattern: 'Cart <*> recalculated in <*>ms',
@@ -371,6 +480,34 @@ const TEMPLATES: Record<string, Template[]> = {
       },
     },
     {
+      id: 'payments.routing',
+      level: 'info',
+      pattern: ROUTING_PATTERN,
+      weight: (i) => 45 - 25 * i,
+      render: ({ r, t }) => {
+        const route = weighted(
+          r,
+          ROUTING_RULES.map((rule) => [rule, rule.weight] as const),
+        );
+        const selected = weighted(r, route.mids);
+        return {
+          message: routingMessage({
+            timestamp: new Date(t - int(r, 1, 40)).toISOString(),
+            thread: `http-nio-8080-exec-${int(r, 1, 24)}`,
+            purchaseId: purchaseId(r),
+            customerTransactionId: `ctx-${hex(mix(r() * 1e9, 11), 12)}`,
+            ruleName: route.rule,
+            eligibleMids: route.mids.map(([mid, weight]) => ({ mid, weight })),
+            selectedMid: selected,
+            amountMinor: int(r, 900, 24000),
+            currency: route.region === 'uk' ? 'GBP' : pick(r, ['EUR', 'EUR', 'EUR', 'USD']),
+            region: route.region,
+            fallback: route.mids.length > 1 && selected !== route.mids[0][0] && r() < 0.2,
+          }),
+        };
+      },
+    },
+    {
       id: 'payments.gc',
       level: 'debug',
       pattern: 'GC pause (G1 Evacuation Pause) <*>ms, heap <*>M-><*>M',
@@ -426,6 +563,17 @@ const TEMPLATES: Record<string, Template[]> = {
         message: `Image not found for product ${int(r, 1000, 1999)}, using placeholder`,
       }),
     },
+    {
+      id: 'catalog.feed_rejected',
+      level: 'warn',
+      pattern:
+        'Supplier feed import from https://feeds.example.com/harborline/products.xml rejected <*> rows: <*>',
+      weight: always(0.3),
+      render: ({ r }) => {
+        const { message, originalBytes } = feedRejectedMessage(mix(r() * 1e9, 13));
+        return { message, fields: { obzly_truncated_bytes: String(originalBytes) } };
+      },
+    },
   ],
   inventory: [
     {
@@ -462,6 +610,23 @@ const TEMPLATES: Record<string, Template[]> = {
       pattern: 'Warehouse sync finished: <*> SKUs updated',
       weight: always(3),
       render: ({ r }) => ({ message: `Warehouse sync finished: ${int(r, 20, 300)} SKUs updated` }),
+    },
+    {
+      id: 'inventory.scanner_upload',
+      level: 'info',
+      pattern: 'Handheld scanner <*> uploaded <*> picks (warehouse AMS-2)',
+      weight: always(2),
+      render: ({ r, t }) => {
+        const [scanner, ahead] = pick(r, DRIFTING_SCANNERS);
+        return {
+          message: `Handheld scanner ${scanner} uploaded ${int(r, 4, 60)} picks (warehouse AMS-2)`,
+          // The scanner's own clock; the log is stored at its arrival time.
+          fields: {
+            scanner_id: scanner,
+            obzly_original_timestamp: new Date(t + ahead + int(r, 0, 900)).toISOString(),
+          },
+        };
+      },
     },
   ],
   search: [
@@ -533,6 +698,22 @@ const TEMPLATES: Record<string, Template[]> = {
           message: `Failed sign-in for ${user} from ${ip} (bad password, ${int(r, 1, 5)} attempts)`,
           clientIp: ip,
           fields: { user_id: user },
+        };
+      },
+    },
+    {
+      // An agent config from before v1.2.6 took any level=<word> as the level;
+      // the Site now keeps the line as info and notes what was sent.
+      id: 'auth.loyalty_tier',
+      level: 'info',
+      pattern: 'Loyalty tier updated for <*>: level=<*> points=<*>',
+      weight: always(3),
+      render: ({ r }) => {
+        const user = userId(r);
+        const tier = pick(r, ['SILVER', 'SILVER', 'GOLD', 'PLATINUM']);
+        return {
+          message: `Loyalty tier updated for ${user}: level=${tier} points=${int(r, 500, 24000)}`,
+          fields: { user_id: user, obzly_original_level: tier },
         };
       },
     },
@@ -711,7 +892,7 @@ export function slotLogs(slot: number, projectId: string = PROJECT_ID, now = Dat
   const key = `${projectId}:${slot}`;
   const hit = cache.get(key);
   // The newest slot is still filling, so it's never cached.
-  if (hit && t0 + SLOT_MS <= now) return hit;
+  if (hit && t0 + SLOT_MS <= now) return withMessageFields(projectId, t0, hit);
 
   const salt = projectSalt(projectId);
   const r = rng(mix(slot, salt, 17));
@@ -772,7 +953,42 @@ export function slotLogs(slot: number, projectId: string = PROJECT_ID, now = Dat
     if (cache.size > CACHE_LIMIT) cache.clear();
     cache.set(key, logs);
   }
-  return logs;
+  return withMessageFields(projectId, t0, logs);
+}
+
+/** A log with the fields taken from its message; null when there are none. */
+const parsedCopies = new WeakMap<GenLog, { isJson: boolean; copy: GenLog | null }>();
+
+function parsedCopy(log: GenLog) {
+  let entry = parsedCopies.get(log);
+  if (!entry) {
+    const { isJson, fields } = messageFields(log.message);
+    // The log's own attributes win over a parsed key with the same name.
+    const copy = Object.keys(fields).length
+      ? { ...log, fields: { ...fields, ...log.fields } }
+      : null;
+    entry = { isJson, copy };
+    parsedCopies.set(log, entry);
+  }
+  return entry;
+}
+
+/**
+ * Project settings › Log parsing: logs received while a switch was on carry
+ * the fields taken from their messages (JSON keys, or key=value pairs).
+ */
+function withMessageFields(projectId: string, t0: number, logs: GenLog[]): GenLog[] {
+  const spans = parsingSpans(projectId);
+  if (!spans || !logs.length) return logs;
+  const reaches = (list: typeof spans.json) => list.some(([, to]) => to === null || to > t0);
+  const json = reaches(spans.json);
+  const kv = reaches(spans.kv);
+  if (!json && !kv) return logs;
+  return logs.map((log) => {
+    const parsed = parsedCopy(log);
+    if (!parsed.copy || !inSpans(parsed.isJson ? spans.json : spans.kv, log.ts)) return log;
+    return parsed.copy;
+  });
 }
 
 export const slotOf = (t: number) => Math.floor(t / SLOT_MS);

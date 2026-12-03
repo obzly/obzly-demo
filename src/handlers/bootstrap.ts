@@ -8,6 +8,7 @@ import type {
 } from '../../entity/projects';
 import type { UIPreferences, UserProfile, UsersSettings } from '../../entity/users';
 import { DemoError, type Router } from '../router';
+import { type ParseMode, parsingOn, setParsing } from '../seed/logParsing';
 import { users } from '../seed/users';
 import { collection, newId, value } from '../store';
 import {
@@ -100,7 +101,26 @@ export const usersSettings = {
   set: (next: UsersSettings): UsersSettings => storedUsersSettings.set(withoutRetired(next)),
 };
 
-const projectDefaults = (id: string, name: string, createdDaysAgo: number): Project => ({
+/** v1.2.6's Log parsing switches; declared here so this still type checks against v1.2.5. */
+interface LogParsing {
+  parseJsonMessages: boolean;
+  parseKvMessages: boolean;
+}
+type DemoProject = Project & LogParsing;
+
+const PARSE_SWITCHES: [keyof LogParsing, ParseMode][] = [
+  ['parseJsonMessages', 'json'],
+  ['parseKvMessages', 'kv'],
+];
+
+/** A project with its Log parsing switches as they are now (seed/logParsing.ts). */
+const withParsing = <T extends Project>(project: T): T & LogParsing => ({
+  ...project,
+  parseJsonMessages: parsingOn(project.id, 'json'),
+  parseKvMessages: parsingOn(project.id, 'kv'),
+});
+
+const projectDefaults = (id: string, name: string, createdDaysAgo: number): DemoProject => ({
   id,
   name,
   createdAt: daysAgo(createdDaysAgo) as unknown as Date,
@@ -115,9 +135,12 @@ const projectDefaults = (id: string, name: string, createdDaysAgo: number): Proj
   maxLogsSizeMb: 0,
   maxLogsLifeDays: 30,
   maxLogSizeKb: 64,
+  // Off for every project until a project admin turns it on (v1.2.6).
+  parseJsonMessages: false,
+  parseKvMessages: false,
 });
 
-export const projects = collection<Project & { userRole?: string; isSystem?: boolean }>(
+export const projects = collection<DemoProject & { userRole?: string; isSystem?: boolean }>(
   'projects',
   () => [
     { ...projectDefaults(PROJECT_ID, PROJECT_NAME, 96), userRole: 'OWNER' },
@@ -273,11 +296,21 @@ export function register(r: Router) {
     const { userRole: _role, isSystem: _system, ...project } = requireProject(req.params.id);
     void _role;
     void _system;
-    return project;
+    return withParsing(project);
   });
   r.put('/projects/:id', (req) => {
     requireProject(req.params.id);
-    return projects.update(req.params.id, req.body as Partial<Project>);
+    const body = (req.body ?? {}) as Partial<DemoProject>;
+    // The switches apply to logs received from now on (an app from before
+    // v1.2.6 doesn't send them: they stay as they are).
+    for (const [key, mode] of PARSE_SWITCHES) {
+      const value = body[key];
+      if (value === undefined) continue;
+      if (typeof value !== 'boolean') throw new DemoError(400, `${key} must be true or false`);
+      setParsing(req.params.id, mode, value);
+    }
+    const updated = projects.update(req.params.id, body) as DemoProject;
+    return withParsing(updated);
   });
   r.delete('/projects/:id', (req) => {
     if (req.params.id === PROJECT_ID)

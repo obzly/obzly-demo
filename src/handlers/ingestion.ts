@@ -103,8 +103,10 @@ function nightlyLastSeen(now: number): number {
 /**
  * What production's receivers refused in the last day, most first (v1.2.4): a
  * broker restart that told metric senders to retry, oversized spans from the
- * support assistant's long LLM conversations, and the nightly export's
- * occasional multi-MB line. The others refused nothing.
+ * support assistant's long LLM conversations, and the nightly export's blank
+ * progress lines. Since v1.2.6 a log over the size limit is kept, cut to fit
+ * (gen/logs.ts), so an empty message is the only log refused on its own.
+ * The others refused nothing.
  */
 function refusals(projectId: string, now: number): IngestionRefusal[] {
   if (projectId !== PROJECT_ID) return [];
@@ -129,7 +131,7 @@ function refusals(projectId: string, now: number): IngestionRefusal[] {
     },
     {
       signal: 'logs',
-      reason: 'LOG_TOO_LARGE',
+      reason: 'MESSAGE_EMPTY',
       count: vary('logs', 9, 12),
       lastAt: at(nightlyLastSeen(now) - 6 * MINUTE),
       retried: false,

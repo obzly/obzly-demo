@@ -730,7 +730,10 @@ export function register(r: Router) {
     const filter = (req.query.get('query') ?? '').toLowerCase();
     const custom = new Set<string>();
     const now = Date.now();
-    for (let slot = slotOf(now) - 360; slot <= slotOf(now); slot += 6) {
+    // Every 6th slot of the last hour, then all of the last 3 minutes, so fields
+    // parsed from messages show up right after Log parsing is turned on.
+    const nowSlot = slotOf(now);
+    for (let slot = nowSlot - 360; slot <= nowSlot; slot += slot < nowSlot - 18 ? 6 : 1) {
       for (const log of slotLogs(slot, req.params.pid, now))
         for (const key of Object.keys(log.fields)) custom.add(key);
     }
