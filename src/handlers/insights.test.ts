@@ -161,7 +161,8 @@ describe('overview', () => {
     expect(refused.map((r) => `${r.signal}/${r.reason}`)).toEqual([
       'metrics/INGEST_UNAVAILABLE',
       'traces/BATCH_TOO_LARGE',
-      'logs/LOG_TOO_LARGE',
+      // A log over the size limit is kept since v1.2.6; an empty one is still refused.
+      'logs/MESSAGE_EMPTY',
     ]);
     expect(refused.map((r) => r.retried)).toEqual([true, false, false]);
     for (const r of refused) {
