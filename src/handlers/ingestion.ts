@@ -8,6 +8,9 @@ import type {
   IngestionSignal,
   IngestionSource,
   IngestionStatus,
+  RefusalDetail,
+  RefusedSample,
+  RefusedSource,
 } from '../../entity/projects';
 import { countLogs } from '../gen/logs';
 import { SUPPORT_ASSISTANT, TRACED_SERVICES } from '../gen/traces';
@@ -100,6 +103,21 @@ function nightlyLastSeen(now: number): number {
   return now >= runEnd ? runEnd : runEnd - DAY;
 }
 
+/** The nightly export's source identity (a service on the batch host). */
+const NIGHTLY_IDENTITY = `service\n\nnightly-export\n${BATCH_HOST}`;
+
+/** The nightly export's share of the blank lines (v1.2.7: refusals know their source). */
+function nightlySource(count: number, lastAt: string): RefusedSource {
+  return {
+    id: sourceId(NIGHTLY_IDENTITY),
+    name: 'nightly-export',
+    identifiedBy: 'service',
+    location: { serviceName: 'nightly-export', host: BATCH_HOST },
+    count,
+    lastAt,
+  };
+}
+
 /**
  * What production's receivers refused in the last day, most first (v1.2.4): a
  * broker restart that told metric senders to retry, oversized spans from the
@@ -137,6 +155,9 @@ function refusals(projectId: string, now: number): IngestionRefusal[] {
       retried: false,
     },
   ];
+  for (const r of refused) {
+    r.sources = r.reason === 'MESSAGE_EMPTY' ? [nightlySource(r.count, r.lastAt)] : [];
+  }
   return refused
     .filter((r) => now - Date.parse(r.lastAt) < REFUSED_WINDOW)
     .sort((a, b) => b.count - a.count);
@@ -246,7 +267,7 @@ export function ingestionStatus(projectId: string, now = Date.now()): IngestionS
       ),
     );
     // The nightly export on the batch VM, quiet between runs.
-    const nightly = `service\n\nnightly-export\n${BATCH_HOST}`;
+    const nightly = NIGHTLY_IDENTITY;
     const lastRun = nightlyLastSeen(now);
     sources.push(
       source(
@@ -319,8 +340,60 @@ export function ingestionStatus(projectId: string, now = Date.now()): IngestionS
   };
 }
 
+/**
+ * One refusal's sources with samples (v1.2.7). Only the blank progress lines are single records
+ * with a source: the others were whole requests.
+ */
+export function refusalDetail(
+  projectId: string,
+  signal: string,
+  reason: string,
+  now = Date.now(),
+): RefusalDetail {
+  const refusal = refusals(projectId, now).find((r) => r.signal === signal && r.reason === reason);
+  const detail: RefusalDetail = {
+    signal: (refusal?.signal ?? signal) as IngestionSignal,
+    reason,
+    windowHours: REFUSED_WINDOW / HOUR,
+    count: refusal?.count ?? 0,
+    lastAt: refusal?.lastAt ?? new Date(now).toISOString(),
+    retried: refusal?.retried ?? false,
+    attributed: 0,
+    sources: [],
+  };
+  if (!refusal || reason !== 'MESSAGE_EMPTY') return detail;
+  const last = Date.parse(refusal.lastAt);
+  const blanks = ['empty', '2 spaces', 'empty', '1 tab', 'empty'];
+  const samples: RefusedSample[] = blanks.map((blank, i) => {
+    const at = new Date(last - i * 47_000).toISOString();
+    return {
+      receivedAt: at,
+      timestamp: at,
+      level: 'info',
+      blank,
+      messageBytes: blank === 'empty' ? 0 : blank === '1 tab' ? 1 : 2,
+      fields: {
+        host_name: BATCH_HOST,
+        log_file_name: 'export.log',
+        log_file_path: '/var/log/nightly-export/export.log',
+        service_name: 'nightly-export',
+      },
+    };
+  });
+  detail.sources = [{ ...nightlySource(refusal.count, refusal.lastAt), samples }];
+  detail.attributed = refusal.count;
+  return detail;
+}
+
 export function register(r: Router) {
   r.get('/projects/:id/ingestion-status', (req) =>
     ingestionStatus(requireProject(req.params.id).id),
+  );
+  r.get('/projects/:id/ingestion-refusals', (req) =>
+    refusalDetail(
+      requireProject(req.params.id).id,
+      req.query.get('signal') ?? '',
+      req.query.get('reason') ?? '',
+    ),
   );
 }

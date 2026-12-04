@@ -9,7 +9,14 @@ import type {
   TestRun,
 } from '../../entity/synthetics';
 import sample from '../../features/synthetics/lib/synthetics-checks.sample.yaml?raw';
-import { probeRunLogs, runIndices, runOf, simulate, syntheticsSeries } from '../gen/synthetics';
+import {
+  probeRunLogs,
+  runIndices,
+  runOf,
+  simulate,
+  simulateRun,
+  syntheticsSeries,
+} from '../gen/synthetics';
 import { rng } from '../lib/rng';
 import { Router } from '../router';
 import { checkId, checks } from '../seed/synthetics';
@@ -243,6 +250,54 @@ describe('synthetics results', () => {
     const now = Date.now();
     const [, last] = runIndices(check, 'aws-us-east-1', now - 600_000, now);
     expect(runOf(check, 'aws-us-east-1', last)).toBe(runOf(check, 'aws-us-east-1', last));
+  });
+});
+
+describe('demo v1.2.7: retries and failure reasons', () => {
+  const peak = incidentStart(Date.now() - 6 * 3_600_000) + 10 * MINUTE;
+  const runs = (slug: string, t: number, n = 600) => {
+    const check = checks.get(checkId(slug))!;
+    return Array.from({ length: n }, (_, i) =>
+      simulateRun(check, 'aws-eu-west-1', 'aws-eu-west-1', t + i, rng(i + 1), 60_000),
+    );
+  };
+
+  it('gives every run that is not green a reason, and shows each failed try', () => {
+    const during = runs('checkout-api', peak);
+    for (const run of during) {
+      expect(Boolean(run.reason)).toBe(run.status !== 'up');
+      expect(run.attempts ?? 1).toBe((run.retried?.length ?? 0) + 1);
+      expect(run.retried?.length ?? 0).toBeLessThanOrEqual(2);
+    }
+    expect(new Set(during.map((run) => run.reason))).toContain('http_status');
+    expect(during.some((run) => run.reason === 'response_timeout')).toBe(true);
+    expect(during.some((run) => run.status === 'up' && run.retried?.length)).toBe(true);
+    expect(during.some((run) => run.status === 'down' && run.attempts === 3)).toBe(true);
+  });
+
+  it('never retries multi-step monitors by default', () => {
+    expect(runs('checkout-flow', peak, 200).every((run) => !run.retried)).toBe(true);
+  });
+
+  it('reads retries from YAML, within 0 to 2', async () => {
+    const yaml = (retries: number) => `apiVersion: obzly.com/synthetics/v1
+kind: MonitorList
+defaults:
+  destination: Harborline Shop
+monitors:
+  - name: Storefront home page
+    type: http
+    retries: ${retries}
+    request:
+      url: https://www.harborline.example.com/
+    assertions:
+      - status: 200
+`;
+    const preview = (retries: number) =>
+      call<ImportPreview>('POST', '/synthetics/checks/import/preview', { yaml: yaml(retries) });
+    expect((await preview(0)).update[0].changes).toContain('retries 1 → 0');
+    expect((await preview(3)).errors[0].message).toContain('retries');
+    expect(await call<string>('GET', '/synthetics/checks/export')).toContain('retries: 2');
   });
 });
 

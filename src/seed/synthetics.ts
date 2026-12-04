@@ -183,6 +183,7 @@ const CHECKS: CheckSeed[] = [
     definition: {
       type: 'http',
       timeoutSeconds: 10,
+      retries: 2,
       request: {
         method: 'GET',
         url: 'https://api.harborline.example.com/checkout/health',

@@ -8,6 +8,7 @@
 import type {
   Assertion,
   AssertionResult,
+  AttemptResult,
   CheckType,
   Definition,
   HTTPRequest,
@@ -274,6 +275,8 @@ function lognormal(r: Rng, sigma: number): number {
 
 const round1 = (value: number) => Math.round(value * 10) / 10;
 
+const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
+
 function describe(a: Assertion): string {
   switch (a.kind) {
     case 'status':
@@ -327,6 +330,7 @@ function compare(op: string, actual: string, expected = ''): boolean {
 function evaluate(assertions: Assertion[] | undefined, response: Response): AssertionResult[] {
   return (assertions ?? []).map((a) => {
     const result: AssertionResult = {
+      kind: a.kind,
       description: describe(a),
       severity: a.severity === 'warn' ? 'warn' : 'fail',
       passed: true,
@@ -389,6 +393,7 @@ interface RequestRun {
   bytes: number;
   redirects: number;
   error?: string;
+  reason?: string;
   failed: boolean;
   endpoint: Endpoint;
   snippet?: string;
@@ -406,6 +411,7 @@ function runRequest(
   fresh: boolean,
   timeoutMs: number,
   incidentOn: boolean,
+  flakeRate = 0.0009,
 ): RequestRun {
   const method = (request.method || 'GET').toUpperCase();
   const endpoint = endpointFor(request.url, method);
@@ -421,6 +427,7 @@ function runRequest(
   let status = expectedStatus(assertions, method);
   let bytes = Math.round(endpoint.bytes * (0.97 + 0.06 * r()));
   let error: string | undefined;
+  let reason: string | undefined;
   let failed = false;
   let snippet: string | undefined;
   const failRoll = r();
@@ -429,7 +436,11 @@ function runRequest(
   if (level > 0 && endpoint.incident === 'fail' && failRoll < level * exposure) {
     failed = true;
     if (failRoll < level * exposure * 0.22) {
-      error = `timed out after ${Math.round(timeoutMs / 1000)}s`;
+      const before = [`DNS ${Math.round(dns)} ms`, `connect ${Math.round(connect)} ms`];
+      if (tls > 0) before.push(`TLS ${Math.round(tls)} ms`);
+      const took = fresh ? `${before.join(', ')}; ` : '';
+      error = `timed out after ${seconds(timeoutMs)} waiting for the response (${took}request sent)`;
+      reason = 'response_timeout';
     } else {
       status = failRoll < level * exposure * 0.7 ? 503 : 502;
       server = 1_400 + 2_600 * r();
@@ -439,18 +450,28 @@ function runRequest(
           ? '{"error":"payments unavailable: database connection pool exhausted (30/30 in use)"}'
           : '<html><body><h1>502 Bad Gateway</h1></body></html>';
     }
-  } else if (flakeRoll < 0.0009) {
+  } else if (flakeRoll < flakeRate) {
     failed = true;
-    error = `dial tcp ${endpoint.ips[0]}:443: connect: connection timed out`;
+    if (flakeRoll < flakeRate / 2) {
+      error = `timed out after ${seconds(timeoutMs)} connecting (DNS ${Math.round(dns)} ms)`;
+      reason = 'connect_timeout';
+    } else {
+      error = `read tcp 198.51.100.24:50412->${endpoint.ips[0]}:443: read: connection reset by peer`;
+      reason = 'connection_reset';
+    }
   }
   const ttfb = round1(server + rtt);
   const transfer = round1((bytes / 2_600) * (rtt > 50 ? 2.2 : 1) + r() * 2);
   const redirects = request.followRedirects === false ? 0 : endpoint.redirects;
   const redirectMs = redirects * (rtt + endpoint.serverMs * 0.15);
   let durationMs = round1(dns + connect + tls + ttfb + transfer + redirectMs);
-  if (error) durationMs = error.startsWith('timed out') ? timeoutMs : Math.min(timeoutMs, 10_000);
-  const phases: Record<string, number> = { dns, connect, ttfb, transfer };
-  if (tls > 0) phases.tls = tls;
+  if (error) {
+    durationMs =
+      reason === 'connection_reset' ? round1(dns + connect + tls + rtt) : round1(timeoutMs);
+  }
+  const phases: Record<string, number> = error ? { dns } : { dns, connect, ttfb, transfer };
+  if (error && reason !== 'connect_timeout') phases.connect = connect;
+  if (tls > 0 && reason !== 'connect_timeout') phases.tls = tls;
   const response: Response = {
     status,
     durationMs,
@@ -465,6 +486,7 @@ function runRequest(
     bytes,
     redirects,
     error,
+    reason,
     failed,
     endpoint,
     snippet,
@@ -542,11 +564,22 @@ export function simulate(
   switch (check.type) {
     case 'http': {
       if (!d.request?.url) break;
-      const run = runRequest(d.request, d.assertions, location, t, r, true, timeoutMs, true);
+      const run = runRequest(
+        d.request,
+        d.assertions,
+        location,
+        t,
+        r,
+        true,
+        timeoutMs,
+        true,
+        HTTP_FLAKE_RATE,
+      );
       result.durationMs = run.durationMs;
       result.phasesMs = run.phases;
       result.resolvedIps = run.endpoint.ips;
       result.error = run.error;
+      result.reason = run.reason;
       result.assertions = run.assertions;
       if (!run.error) {
         result.httpStatus = run.status;
@@ -651,6 +684,82 @@ export function simulate(
       result.status = statusFrom(result.error, result.assertions);
       break;
     }
+  }
+  settleReason(result);
+  return result;
+}
+
+const HTTP_FLAKE_RATE = 0.004;
+
+/** The probe's failure reason for an error text (checks/reason.go, for the texts used here). */
+function reasonFromText(text: string): string {
+  const lower = text.toLowerCase();
+  if (lower.includes('waiting for the response')) return 'response_timeout';
+  if (lower.includes('connecting')) return 'connect_timeout';
+  if (lower.includes('connection refused')) return 'connection_refused';
+  if (lower.includes('connection reset')) return 'connection_reset';
+  if (lower.includes('certificate')) return 'certificate';
+  if (lower.includes('packet') || lower.includes('no reply')) return 'packet_loss';
+  if (lower.includes('no answer')) return 'dns_answer';
+  return 'error';
+}
+
+/** Why a run wasn't green: the check's own reason, its error, a failed step or assertion. */
+function settleReason(result: RunResult) {
+  if (result.status === 'up') {
+    delete result.reason;
+    return;
+  }
+  if (result.reason) return;
+  delete result.reason;
+  const step = result.steps?.find((s) => s.status === 'down' || s.status === 'warn');
+  const error = result.steps?.length ? step?.error : result.error;
+  if (error) {
+    result.reason = reasonFromText(error);
+    return;
+  }
+  const failed = (step?.assertions ?? result.assertions)?.find((a) => !a.passed);
+  if (failed) result.reason = failed.kind === 'status' ? 'http_status' : 'assertion';
+  else result.reason = result.tls ? 'certificate' : 'error';
+}
+
+const RETRY_DELAY_MS = 5_000;
+
+/**
+ * A scheduled run: a failed try is tried again 5 s later, up to the monitor's retries (default 1,
+ * none for multi-step), while a retry can still finish before the next run. Editor Tests use
+ * simulate and are never retried.
+ */
+export function simulateRun(
+  check: SimCheck,
+  location: string,
+  probe: string,
+  t: number,
+  r: Rng,
+  intervalMs: number,
+): RunResult {
+  const d = check.definition;
+  const retries = d.retries ?? (check.type === 'multi' ? 0 : 1);
+  const timeoutMs = (d.timeoutSeconds || (check.type === 'multi' ? 60 : 10)) * 1000;
+  let started = t;
+  let result = simulate(check, location, probe, started, r);
+  const retried: AttemptResult[] = [];
+  for (let i = 0; i < retries && result.status === 'down'; i++) {
+    const next = started + Math.round(result.durationMs) + RETRY_DELAY_MS;
+    if (next + timeoutMs > t + intervalMs) break;
+    retried.push({
+      startedAt: result.startedAt,
+      reason: result.reason,
+      error: result.error,
+      httpStatus: result.httpStatus,
+      durationMs: result.durationMs,
+    });
+    started = next;
+    result = simulate(check, location, probe, started, r);
+  }
+  if (retried.length) {
+    result.attempts = retried.length + 1;
+    result.retried = retried;
   }
   return result;
 }
@@ -770,6 +879,12 @@ export function summary(result: RunResult): string {
     const failed = result.assertions?.find((a) => !a.passed);
     if (failed) text += `: ${failed.description} failed (got ${failed.actual ?? ''})`;
   }
+  const first = result.retried?.[0];
+  if (first) {
+    const tries = result.retried!.length + 1;
+    const why = first.error || (first.httpStatus ? `HTTP ${first.httpStatus}` : '');
+    text += ` (try ${tries} of ${tries}; try 1 failed${why ? `: ${why}` : ''})`;
+  }
   for (const step of result.steps ?? []) {
     text += `\n${step.index}. ${step.name}: `;
     if (step.status === 'skipped') {
@@ -839,7 +954,7 @@ export function runOf(check: StoredCheck, location: string, k: number): RunResul
   const t = k * intervalMs + phaseOf(check.id, location, intervalMs);
   const probe = probeForLocation(location);
   const r = rng(mix(hashString(check.id), hashString(location), k));
-  const result = simulate(check, location, probe?.name ?? location, t, r);
+  const result = simulateRun(check, location, probe?.name ?? location, t, r, intervalMs);
   if (outcomeCache.size > 250_000) outcomeCache.clear();
   outcomeCache.set(key, result);
   return result;
@@ -1120,14 +1235,19 @@ export function runLog(check: StoredCheck, location: string, k: number, projectI
   if (run.tls) fields.tls_verified = String(run.tls.verified);
   if (run.httpStatus) fields.http_status = String(run.httpStatus);
   if (run.error) fields.error = run.error;
+  if (run.reason) fields.reason = run.reason;
+  if (run.attempts) fields.attempts = String(run.attempts);
   return {
     id: `syn-${hex(mix(hashString(check.id), hashString(location), k), 24)}`,
     projectId,
-    timestamp: new Date(t).toISOString(),
+    // The last try's start, as the probe stamps it.
+    timestamp: run.startedAt,
     level: LEVEL[run.status],
     message: summary(run),
     fields,
-    createdAt: new Date(t + Math.max(800, run.durationMs) + 400).toISOString(),
+    createdAt: new Date(
+      Date.parse(run.startedAt) + Math.max(800, run.durationMs) + 400,
+    ).toISOString(),
   };
 }
 
