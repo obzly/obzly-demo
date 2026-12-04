@@ -159,6 +159,10 @@ function normalizeDefinition(input: Definition | undefined, intervalSeconds: num
   if (definition.timeoutSeconds > intervalSeconds) {
     bad('timeout must not be longer than the interval');
   }
+  const retries = definition.retries;
+  if (retries !== undefined && retries !== null && !(retries >= 0 && retries <= 2)) {
+    bad('retries must be between 0 and 2');
+  }
   const target = (definition.target ?? '').trim();
   switch (definition.type) {
     case 'http': {
@@ -324,6 +328,8 @@ function describeChanges(old: StoredCheck, next: StoredCheck, secrets: Record<st
   if (a.timeoutSeconds !== b.timeoutSeconds) {
     changes.push(`timeout ${a.timeoutSeconds}s → ${b.timeoutSeconds}s`);
   }
+  const retries = (d: Definition) => d.retries ?? (d.type === 'multi' ? 0 : 1);
+  if (retries(a) !== retries(b)) changes.push(`retries ${retries(a)} → ${retries(b)}`);
   const target = (d: Definition) => d.request?.url ?? d.steps?.[0]?.request.url ?? d.target ?? '';
   if (target(a) !== target(b)) changes.push(`target ${target(a)} → ${target(b)}`);
   else if (json(a.request) !== json(b.request)) changes.push('request changed');

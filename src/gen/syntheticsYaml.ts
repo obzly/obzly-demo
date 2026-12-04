@@ -103,6 +103,7 @@ function monitorYaml(m: FileMonitor): Obj {
   if (!m.enabled) out.enabled = false;
   out.interval = seconds(m.intervalSeconds);
   out.timeout = seconds(d.timeoutSeconds);
+  if (d.retries !== undefined && d.retries !== null) out.retries = d.retries;
   if (m.locations.length) out.locations = m.locations;
   if (m.destination) out.destination = m.destination;
   if (m.downLocations > 0) out.down_locations = m.downLocations;
@@ -222,6 +223,7 @@ const MONITOR_FIELDS = new Set([
   'enabled',
   'interval',
   'timeout',
+  'retries',
   'locations',
   'destination',
   'down_locations',
@@ -390,6 +392,13 @@ function parseMonitor(raw: Obj, defaults: Defaults): FileMonitor {
     throw new Problem('timeout must not be longer than the interval');
   }
   const definition: Definition = { type: type as Definition['type'], timeoutSeconds };
+  if (raw.retries !== undefined && raw.retries !== null) {
+    const retries = Number(raw.retries);
+    if (!Number.isInteger(retries) || retries < 0 || retries > 2) {
+      throw new Problem('retries must be between 0 and 2');
+    }
+    definition.retries = retries;
+  }
   const target = asString(raw.target).trim();
   if (target) definition.target = target;
   if (raw.request !== undefined) definition.request = parseRequest(raw.request);
