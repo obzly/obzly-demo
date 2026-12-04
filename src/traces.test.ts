@@ -8,6 +8,7 @@ import type { GetTraceResponse, ListTracesResponse, SpansStats } from '../entity
 import { llmSpansBetween } from './gen/aiUsage';
 import { slotLogs, slotOf } from './gen/logs';
 import { aggregateSpanPanel } from './gen/traces';
+import { BUCKET_MS } from './gen/tracesCorrelation';
 import { register as registerServiceMap } from './handlers/serviceMap';
 import { register as registerTraces } from './handlers/traces';
 import { type DemoRequest, Router } from './router';
@@ -282,7 +283,8 @@ describe('service map', () => {
 
 describe('correlation', () => {
   it('groups each incident window into a trace-linked checkout session', async () => {
-    const now = Date.now();
+    // End at the last settled bucket: a session still in progress grows between reads.
+    const now = Math.floor((Date.now() - MINUTE) / BUCKET_MS) * BUCKET_MS - 1;
     const { result, ms } = await timed(() =>
       call<{ sessions: Session[] }>(
         'GET',
