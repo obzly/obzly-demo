@@ -35,10 +35,10 @@ const MORE_SITES = 'Registering another Site (it needs a real Obzly Site to conn
 export const DEMO_VERSION: string =
   (import.meta.env.VITE_APP_VERSION as string | undefined) || '1.0.0';
 
-/** Schema: the newest migration this build ships (v1.2.6's), applied 9 days ago. */
-const SCHEMA_VERSION = 20261204120000;
+/** Schema: the newest migration this build ships (v1.3.0's sites.ingest_relay_enabled). */
+const SCHEMA_VERSION = 20261207120000;
 const RECENT_MIGRATIONS = [
-  20261204120000, 20261204090000, 20261203101500, 20261202173200, 20261202173100,
+  20261207120000, 20261205100000, 20261205090000, 20261204120000, 20261204090000,
 ];
 
 const fromVersion = (version: number) => {
@@ -130,7 +130,7 @@ function schemaStatus(now: number): UpgradeStatus['schema'] {
   return {
     currentVersion: SCHEMA_VERSION,
     latestAvailable: SCHEMA_VERSION,
-    appliedCount: 104,
+    appliedCount: 107,
     state: 'up-to-date',
     releasesAhead: 0,
     recent: RECENT_MIGRATIONS.map((version) => ({
@@ -210,6 +210,11 @@ interface SiteRecord {
   enabled: boolean;
   displayName: string;
   environment: SiteEnvironment;
+  /**
+   * v1.3.0: takes OTLP through the control plane's /ingest/<siteId> relay.
+   * Absent on a Site saved before, which keeps it off.
+   */
+  ingestRelay?: boolean;
   createdAt: When;
   updatedAt: When;
 }
@@ -222,13 +227,16 @@ const sites = collection<SiteRecord>('sites', () => [
     enabled: true,
     displayName: DEMO_SITE_DISPLAY_NAME,
     environment: DEMO_SITE_ENVIRONMENT,
+    // The Site is private; developers' Claude Code sends through the control plane.
+    ingestRelay: true,
     createdAt: ago(118 * DAY),
-    updatedAt: ago(40 * DAY),
+    updatedAt: ago(5 * DAY + 3 * HOUR),
   },
 ]);
 
 const toSiteAdmin = (site: SiteRecord): SiteAdmin => ({
   ...site,
+  ingestRelay: site.ingestRelay ?? false,
   createdAt: isoOf(site.createdAt),
   updatedAt: isoOf(site.updatedAt),
 });
@@ -239,6 +247,7 @@ const toSite = (site: SiteRecord): Site => ({
   enabled: site.enabled,
   displayName: site.displayName,
   environment: site.environment,
+  ingestRelay: site.ingestRelay ?? false,
   // The signed-in user is a central admin.
   siteRole: 'ADMIN',
 });
@@ -453,6 +462,7 @@ export function register(r: Router) {
       enabled?: boolean;
       displayName?: string;
       environment?: SiteEnvironment;
+      ingestRelay?: boolean;
     };
     const name = (body.name ?? '').trim();
     if (!name) throw new DemoError(400, 'name is required');
@@ -460,6 +470,12 @@ export function register(r: Router) {
     if (!/^https?:\/\//.test(apiUrl)) throw new DemoError(400, 'apiUrl must be an http(s) URL');
     if (body.environment !== undefined && !ENVIRONMENTS.includes(body.environment))
       throw new DemoError(400, 'environment must be production, staging, development or empty');
+    if (
+      body.ingestRelay !== undefined &&
+      body.ingestRelay !== null &&
+      typeof body.ingestRelay !== 'boolean'
+    )
+      throw new DemoError(400, 'ingestRelay must be true or false');
     const enabled = body.enabled ?? site.enabled;
     if (!enabled && sites.all().filter((s) => s.enabled).length === 1)
       throw new DemoError(
@@ -472,6 +488,8 @@ export function register(r: Router) {
       enabled,
       displayName: body.displayName === undefined ? site.displayName : body.displayName.trim(),
       environment: body.environment ?? site.environment,
+      // Left out (the enable/disable toggle) keeps the stored value.
+      ingestRelay: body.ingestRelay ?? site.ingestRelay ?? false,
       updatedAt: Date.now(),
     }) as SiteRecord;
     recordAudit(`Site updated: ${site.id}`);

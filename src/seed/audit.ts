@@ -138,6 +138,14 @@ function seedHistory(): AuditRecord[] {
       `Access token created: Cursor (cloud cost review) (obz_demo_pat_${hex(hashString('cursor-cost'), 6)}...), read-only, sites ${DEMO_SITE_ID}, all projects, toolsets core, cost, posture`,
       DEMO_USER_ID,
     ],
+    // v1.3.0: the private Site takes Claude Code's telemetry through the control plane.
+    [5 * DAY + 3 * HOUR, `Site updated: ${DEMO_SITE_ID}`, DEMO_USER_ID],
+    [
+      5 * DAY + 2 * HOUR,
+      `API key created: claude-code (developer laptops) (${keyPrefix('claude-code-relay')}), scopes: ingest relay`,
+      P.priya.id,
+      prod,
+    ],
     [7 * HOUR, 'Dashboard updated: Checkout health', P.marcus.id, prod],
     [
       3 * HOUR,

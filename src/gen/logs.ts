@@ -82,6 +82,12 @@ interface Template {
   weight: (incident: number) => number;
   render: (ctx: Ctx) => Rendered;
   traced?: boolean;
+  /**
+   * A raw JSON line shipped from a file, sent without a level: stored as
+   * `level` (info), or with the message's own level while the project parses
+   * JSON messages (v1.3.0).
+   */
+  noLevelSent?: boolean;
 }
 
 const routes = [
@@ -207,6 +213,58 @@ const ROUTING_PATTERN = routingMessage({
   region: '<*>',
   fallback: '<*>',
 }).replace(/"<\*>"/g, '<*>');
+
+/**
+ * A JSON line as the Site keeps it (keys sorted, indented), and its pattern:
+ * the same line with every varying value as <*>.
+ */
+const jsonLine = (v: Record<string, unknown>) => sortedJson(v, 2);
+const jsonPattern = (v: Record<string, unknown>) =>
+  jsonLine(v)
+    .replace(/"<\*>"/g, '<*>')
+    .replace(/: -1(,?)$/gm, ': <*>$1');
+
+/**
+ * The storefront's price and recommendation workers log with pino to a file
+ * the collector ships as is, so the line's numeric level isn't sent as one.
+ */
+const pinoLine = (
+  level: number,
+  v: { time: number | string; pid: number | string; msg: string } & Record<string, unknown>,
+) => ({ level, name: 'storefront-worker', ...v });
+
+const PRICE_STALE = (v: Record<string, unknown>) =>
+  pinoLine(40, {
+    time: v.time as number,
+    pid: v.pid as number,
+    msg: 'price feed stale, serving cached prices',
+    feed: v.feed,
+    ageSeconds: v.ageSeconds,
+    cachedSkus: v.cachedSkus,
+  });
+
+const RECS_FAILED = (v: Record<string, unknown>) =>
+  pinoLine(50, {
+    time: v.time as number,
+    pid: v.pid as number,
+    msg: 'recommendations request failed',
+    cartId: v.cartId,
+    err: {
+      type: 'FetchError',
+      message: `request to http://search.shop.svc.cluster.local:8000/v1/suggest failed, reason: ${v.reason}`,
+    },
+  });
+
+/** catalog's jobs log with python-json-logger: the level is `levelname`. */
+const THUMBNAIL_SLOW = (v: Record<string, unknown>) => ({
+  asctime: v.asctime,
+  levelname: 'WARNING',
+  name: 'harborline.catalog.jobs',
+  message: 'thumbnail generation slow',
+  product_id: v.productId,
+  duration_ms: v.durationMs,
+  images: v.images,
+});
 
 /** The project's maximum log size (Settings › Limits): 64 KB. */
 const MAX_LOG_BYTES = 64 * 1024;
@@ -345,6 +403,46 @@ const TEMPLATES: Record<string, Template[]> = {
           fields: { upstream, duration_ms: String(ms) },
         };
       },
+    },
+    {
+      id: 'storefront.price_stale',
+      level: 'info',
+      noLevelSent: true,
+      pattern: jsonPattern(
+        PRICE_STALE({ time: -1, pid: -1, feed: '<*>', ageSeconds: -1, cachedSkus: -1 }),
+      ),
+      weight: always(1.5),
+      render: ({ r, t }) => ({
+        message: jsonLine(
+          PRICE_STALE({
+            time: t,
+            pid: int(r, 18, 64),
+            feed: pick(r, ['eu-retail', 'uk-retail', 'outlet']),
+            ageSeconds: int(r, 610, 2400),
+            cachedSkus: int(r, 1200, 4800),
+          }),
+        ),
+      }),
+    },
+    {
+      id: 'storefront.recs_failed',
+      level: 'info',
+      noLevelSent: true,
+      pattern: jsonPattern(RECS_FAILED({ time: -1, pid: -1, cartId: '<*>', reason: '<*>' })),
+      weight: always(0.6),
+      render: ({ r, t }) => ({
+        message: jsonLine(
+          RECS_FAILED({
+            time: t,
+            pid: int(r, 18, 64),
+            cartId: hex(mix(r() * 1e9), 6),
+            reason: pick(r, [
+              'socket hang up',
+              'getaddrinfo EAI_AGAIN search.shop.svc.cluster.local',
+            ]),
+          }),
+        ),
+      }),
     },
   ],
   checkout: [
@@ -573,6 +671,25 @@ const TEMPLATES: Record<string, Template[]> = {
         const { message, originalBytes } = feedRejectedMessage(mix(r() * 1e9, 13));
         return { message, fields: { obzly_truncated_bytes: String(originalBytes) } };
       },
+    },
+    {
+      id: 'catalog.thumbnail_slow',
+      level: 'info',
+      noLevelSent: true,
+      pattern: jsonPattern(
+        THUMBNAIL_SLOW({ asctime: '<*>', productId: -1, durationMs: -1, images: -1 }),
+      ),
+      weight: always(1.2),
+      render: ({ r, t }) => ({
+        message: jsonLine(
+          THUMBNAIL_SLOW({
+            asctime: new Date(t).toISOString().replace('T', ' ').replace('Z', '').replace('.', ','),
+            productId: int(r, 1000, 1999),
+            durationMs: int(r, 2100, 9800),
+            images: int(r, 4, 18),
+          }),
+        ),
+      }),
     },
   ],
   inventory: [
@@ -962,11 +1079,13 @@ const parsedCopies = new WeakMap<GenLog, { isJson: boolean; copy: GenLog | null 
 function parsedCopy(log: GenLog) {
   let entry = parsedCopies.get(log);
   if (!entry) {
-    const { isJson, fields } = messageFields(log.message);
+    const { isJson, fields, level } = messageFields(log.message);
     // The log's own attributes win over a parsed key with the same name.
     const copy = Object.keys(fields).length
       ? { ...log, fields: { ...fields, ...log.fields } }
       : null;
+    // A log sent without a level takes the JSON message's (v1.3.0); a sent one wins.
+    if (copy && isJson && level && templateFor(log.template)?.noLevelSent) copy.level = level;
     entry = { isJson, copy };
     parsedCopies.set(log, entry);
   }

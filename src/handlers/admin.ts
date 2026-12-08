@@ -226,9 +226,10 @@ function projectRole(value: unknown): ProjectRoleName {
 
 /**
  * API key scopes (v1.2.5): every key ingests; "cloud" lets it post cloud cost,
- * advice and posture data, "read" read its project's metrics and traces.
+ * advice and posture data, "read" read its project's metrics and traces, and
+ * "relay" (v1.3.0) send through the control plane's relay to a private Site.
  */
-const KEY_SCOPES = ['ingest', 'cloud', 'read'] as const;
+const KEY_SCOPES = ['ingest', 'cloud', 'read', 'relay'] as const;
 type KeyScope = (typeof KEY_SCOPES)[number];
 
 interface ApiKeyRecord {
@@ -296,6 +297,16 @@ const apiKeys = collection<ApiKeyRecord>('apiKeys', () => [
     'ingest',
     'read',
   ]),
+  // Developers' Claude Code can't reach the private Site: it sends through the control plane.
+  keySeed(
+    'claude-code-relay',
+    PROJECT_ID,
+    'claude-code (developer laptops)',
+    'ACTIVE',
+    5 * DAY + 2 * HOUR,
+    MINUTE,
+    ['ingest', 'relay'],
+  ),
   keySeed('legacy-fluentbit', PROJECT_ID, 'legacy fluent-bit', 'DISABLED', 90 * DAY, 41 * DAY, [
     'ingest',
     'cloud',
