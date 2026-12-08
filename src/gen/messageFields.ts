@@ -116,6 +116,82 @@ export function kvMessageFields(message: string): Record<string, string> {
 }
 
 /**
+ * The keys a JSON message may carry its level in, in the order they're looked
+ * for, case ignored (v1.3.0): logstash/logback, Serilog, Python, ECS's
+ * log.level, flat or nested as {"log":{"level":...}}.
+ */
+const MESSAGE_LEVEL_KEYS = ['level', 'severity', 'loglevel', 'log_level', 'levelname', 'log.level'];
+
+/** pino's and bunyan's numeric levels. */
+const PINO_LEVELS: Record<string, string> = {
+  '10': 'trace',
+  '20': 'debug',
+  '30': 'info',
+  '40': 'warn',
+  '50': 'error',
+  '60': 'fatal',
+};
+
+function messageLevelValue(value: unknown): string {
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'number') return PINO_LEVELS[String(value)] ?? '';
+  return '';
+}
+
+/** The level a JSON object message names, as sent, or '' (jsonMessageLevel). */
+export function jsonMessageLevel(value: unknown): string {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return '';
+  let best = MESSAGE_LEVEL_KEYS.length;
+  let level = '';
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    let rank = MESSAGE_LEVEL_KEYS.indexOf(key.toLowerCase());
+    let keyValue = raw;
+    if (rank < 0 && key.toLowerCase() === 'log' && raw && typeof raw === 'object') {
+      rank = MESSAGE_LEVEL_KEYS.length - 1;
+      keyValue = (raw as Record<string, unknown>).level;
+    }
+    if (rank < 0 || rank >= best) continue;
+    const found = messageLevelValue(keyValue);
+    if (found) {
+      best = rank;
+      level = found;
+    }
+  }
+  return level;
+}
+
+/** A level as the Site stores it (normalizeLogLevel), or '' for one it doesn't know. */
+export function normalizeLevel(level: string): string {
+  switch (level.trim().toUpperCase()) {
+    case 'DEBUG':
+    case 'TRACE':
+    case 'VERBOSE':
+    case 'SILLY':
+      return 'debug';
+    case 'INFO':
+    case 'INFORMATION':
+    case 'NOTICE':
+      return 'info';
+    case 'WARN':
+    case 'WARNING':
+      return 'warn';
+    case 'ERROR':
+    case 'ERR':
+    case 'PANIC':
+    case 'CRITICAL':
+    case 'CRIT':
+    case 'ALERT':
+    case 'EMERG':
+    case 'EMERGENCY':
+      return 'error';
+    case 'FATAL':
+      return 'fatal';
+    default:
+      return '';
+  }
+}
+
+/**
  * The fields the Site takes from a message with the project's switches:
  * `isJson` says which switch applies (JSON parsing for a JSON message,
  * key=value parsing for any other).
@@ -123,8 +199,15 @@ export function kvMessageFields(message: string): Record<string, string> {
 export function messageFields(message: string): {
   isJson: boolean;
   fields: Record<string, string>;
+  /** A JSON message's own level, normalized; '' when it names none the Site knows. */
+  level: string;
 } {
   const json = decodeJsonMessage(message);
-  if (json) return { isJson: true, fields: jsonMessageFields(json.value) };
-  return { isJson: false, fields: kvMessageFields(message.trim()) };
+  if (json)
+    return {
+      isJson: true,
+      fields: jsonMessageFields(json.value),
+      level: normalizeLevel(jsonMessageLevel(json.value)),
+    };
+  return { isJson: false, fields: kvMessageFields(message.trim()), level: '' };
 }
