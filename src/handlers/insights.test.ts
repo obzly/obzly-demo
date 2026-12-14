@@ -411,7 +411,7 @@ describe('notification templates and incident notifications', () => {
         { kind, subject: view.defaultSubject, body: view.defaultBody },
       );
       expect(preview.errors, kind).toEqual([]);
-      expect(preview.samples).toHaveLength(8);
+      expect(preview.samples).toHaveLength(9);
       const critical = preview.samples[0];
       if (kind === 'email') {
         expect(critical.subject).toBe(

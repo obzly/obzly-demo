@@ -54,7 +54,7 @@ describe('synthetics monitors', () => {
     const list = await call<CheckView[]>('GET', '/synthetics/checks');
     expect(list.length).toBeGreaterThanOrEqual(10);
     expect(new Set(list.map((c) => c.type))).toEqual(
-      new Set(['http', 'multi', 'tls', 'tcp', 'dns', 'icmp']),
+      new Set(['http', 'browser', 'multi', 'tls', 'tcp', 'dns', 'icmp']),
     );
     const flow = list.find((c) => c.id === checkId('checkout-flow'))!;
     expect(flow.destination.projectId).toBe(PROJECT_ID);

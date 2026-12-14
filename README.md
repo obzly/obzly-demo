@@ -21,13 +21,16 @@ For a problem in Obzly itself, use [obzly/obzly](https://github.com/obzly/obzly/
 - The sample data is a fictional online shop, Harborline (`src/world.ts`). Logs, traces and
   metrics are generated from the time range with a seeded random generator, so any range shows
   consistent data. A payments incident recurs every six hours.
-- What a visitor creates or changes is saved in their browser's localStorage (`obzly_demo_v1`).
+- What a visitor creates or changes is saved in their browser's localStorage (`obzly_demo_v3`).
   Nothing is sent anywhere.
 - SQL mode runs a real DuckDB (WebAssembly, downloaded the first time it's used). PromQL is a
   built-in subset (`src/query/`).
 - Visitors start on the app's real sign-in page. `src/signInPrefill.ts` fills in the demo account
   with a random password, then a random code on the two-factor step; any password and any
   6-digit code work. Signing out goes back there.
+- Browser monitors have no browser behind them: their runs are generated, failure screenshots
+  are drawn (`src/gen/screenshot.ts`), and a probe group added in the wizard "connects" by
+  itself after a few seconds.
 - SSO, sending email and cloud credential tests answer "not available in the demo".
 
 All names, hosts and addresses in the sample data are fictional (`*.example.com`, documentation IP

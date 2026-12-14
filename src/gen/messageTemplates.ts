@@ -27,7 +27,8 @@ export function normalizeSeverity(value: unknown): Severity {
 // --- the built-in templates (the server's templates_defaults.go) --------------------
 
 const TITLE =
-  '{{if .Emoji}}{{.Emoji}} {{end}}[{{upper .Status}}] {{if not .Test}}{{.Severity}}: {{end}}{{.Rule.Name}}';
+  '{{if .Emoji}}{{.Emoji}} {{end}}[{{upper .Status}}] {{if not .Test}}{{.Severity}}: {{end}}{{.Rule.Name}}' +
+  '{{if .Alerts}} ({{.AlertCount}} alerts){{end}}';
 
 const EMAIL_BODY = `${TITLE}
 {{- if .Summary}}
@@ -40,6 +41,12 @@ Signals: {{.Incident.SignalCount}} ({{.Incident.ErrorLogs}} error logs, {{.Incid
 {{- range .Incident.TopServices}}
 - {{.Name}}: {{.Total}} errors
 {{- end}}
+{{else if .Alerts}}
+{{range .Alerts}}- {{range $i, $l := .SortedLabels}}{{if $i}}, {{end}}{{$l.Name}}={{$l.Value}}{{end}}: {{.Value}}{{if .Duration}} ({{.Duration}}){{end}}
+{{end -}}
+{{if .MoreAlerts}}and {{.MoreAlerts}} more
+{{end}}
+Threshold {{.Comparison}} {{.Threshold}}
 {{else if not .Test}}
 Value {{.Value}} ({{.Comparison}} {{.Threshold}})
 {{end -}}
@@ -66,6 +73,14 @@ Services: {{join ", " .Incident.Services}} · {{.Incident.SignalCount}} signals
 {{- range .Incident.TopServices}}
 • {{.Name}}: {{.Total}} errors
 {{- end}}
+{{- else if .Alerts}}
+{{- range .Alerts}}
+• {{range $i, $l := .SortedLabels}}{{if $i}}, {{end}}\`{{$l.Name}}={{$l.Value}}\`{{end}}: \`{{.Value}}\`{{if .Duration}} ({{.Duration}}){{end}}
+{{- end}}
+{{- if .MoreAlerts}}
+and {{.MoreAlerts}} more
+{{- end}}
+Threshold {{.Comparison}} {{.Threshold}}
 {{- else if not .Test}}
 Value \`{{.Value}}\` ({{.Comparison}} {{.Threshold}})
 {{- end}}
@@ -119,6 +134,8 @@ export interface SampleNotification {
   endsAt?: number;
   labels: Record<string, string>;
   fingerprint: string;
+  /** The alerts of one message about several (two or more). */
+  alerts?: { measured: number; startsAt: number; labels: Record<string, string> }[];
   incident?: {
     id: string;
     services: string[];
@@ -202,11 +219,29 @@ export function sampleNotifications(now = Date.now()) {
       ],
     },
   });
+  // Three services firing the same rule, sent as one message.
+  const group: SampleNotification = {
+    ...alert('firing', 'high'),
+    ruleName: 'High error rate',
+    labels: { alertname: 'High error rate', env: 'production' },
+    description: '',
+    fingerprint: '',
+    alerts: ['checkout', 'payments', 'cart'].map((service, i) => ({
+      measured: 0.0734 + i / 50,
+      startsAt: startsAt + i * MINUTE,
+      labels: {
+        alertname: 'High error rate',
+        service_name: service,
+        env: 'production',
+      },
+    })),
+  };
   return [
     { key: 'firing-critical', label: 'Critical firing', n: alert('firing', 'critical') },
     { key: 'firing-high', label: 'High firing', n: alert('firing', 'high') },
     { key: 'firing-medium', label: 'Medium firing', n: alert('firing', 'medium') },
     { key: 'firing-low', label: 'Low firing', n: alert('firing', 'low') },
+    { key: 'firing-group', label: 'Several alerts firing', n: group },
     { key: 'resolved', label: 'Resolved', n: alert('resolved', 'high') },
     { key: 'test', label: 'Test', n: test },
     { key: 'incident-open', label: 'Incident opened', n: incident('firing') },
@@ -317,7 +352,25 @@ function templateData(n: SampleNotification, rc: RenderContext, esc: (s: string)
   const keys = Object.keys(n.labels).sort();
   const labels = new Map(keys.map((k) => [esc(k), esc(n.labels[k])]));
   const end = n.status === 'test' ? 0 : (n.endsAt ?? rc.now);
+  // Each alert of a group shows the labels that tell it apart.
+  const alerts = (n.alerts?.length ?? 0) > 1 ? n.alerts! : [];
+  const own = (all: Record<string, string>) =>
+    Object.keys(all)
+      .sort()
+      .filter((name) => n.labels[name] !== all[name])
+      .map((name) => ({ Name: esc(name), Value: esc(all[name]) }));
   return {
+    AlertCount: Math.max(1, alerts.length),
+    MoreAlerts: 0,
+    Alerts: alerts.map((a) => ({
+      Severity: n.severity.charAt(0).toUpperCase() + n.severity.slice(1),
+      Value: formatValue(a.measured),
+      Labels: new Map(Object.keys(a.labels).map((k) => [esc(k), esc(a.labels[k])])),
+      SortedLabels: own(a.labels),
+      StartsAt: utcText(a.startsAt),
+      EndsAt: '',
+      Duration: humanDuration(rc.now - a.startsAt),
+    })),
     Kind: n.kind,
     Status: esc(n.status),
     Test: n.status === 'test',
@@ -386,6 +439,15 @@ function webhookBody(n: SampleNotification, rc: RenderContext) {
     link: rc.link,
   };
   if (n.incident) body.incident = n.incident;
+  if (n.alerts) {
+    body.alerts = n.alerts.map((a, i) => ({
+      labels: a.labels,
+      value: a.measured,
+      severity: n.severity,
+      fingerprint: ['checkout', 'payments', 'cart'][i],
+      startsAt: goTime(a.startsAt),
+    }));
+  }
   return Object.fromEntries(
     Object.keys(body)
       .sort()

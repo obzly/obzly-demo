@@ -5,6 +5,7 @@ import { register as alerting } from './alerting';
 import { register as bootstrap } from './bootstrap';
 import { register as cost } from './cost';
 import { register as dashboards } from './dashboards';
+import { register as health } from './health';
 import { register as ingestion } from './ingestion';
 import { register as inventory } from './inventory';
 import { register as logInsights } from './logInsights';
@@ -42,6 +43,7 @@ export function buildRouter(): Router {
     organizations,
     admin,
     sites,
+    health,
   ]) {
     register(router);
   }

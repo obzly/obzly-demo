@@ -26,11 +26,12 @@ import { register as admin } from './admin';
 import { call, routerWith } from './admin.testkit';
 import { register as aiUsage } from './aiUsage';
 import { register as bootstrap } from './bootstrap';
+import { register as health } from './health';
 import { register as ingestion } from './ingestion';
 import { register } from './organizations';
 import { register as sites } from './sites';
 
-const router = routerWith(bootstrap, register, admin, sites, aiUsage, ingestion);
+const router = routerWith(bootstrap, register, admin, sites, aiUsage, ingestion, health);
 
 describe('demo organizations', () => {
   beforeEach(() => resetDemo());
