@@ -76,7 +76,7 @@ export function screenshotSvg(shot: Shot): string {
       text(width / 2, 94, 14, 'nginx', 'text-anchor="middle"'),
     );
   } else {
-    const harborline = host.endsWith('harborline.example.com');
+    const harborline = host.endsWith('.harborline.example.com');
     parts.push(
       `<rect width="${width}" height="64" fill="#10324a"/>`,
       text(margin, 40, 22, harborline ? 'Harborline' : host, 'fill="#ffffff" font-weight="700"'),

@@ -606,7 +606,7 @@ function runPage(
     false,
     BROWSER_FLAKE_RATE,
   );
-  const level = checkout && host.endsWith('harborline.example.com') ? incidentLevel(t) : 0;
+  const level = checkout && host.endsWith('.harborline.example.com') ? incidentLevel(t) : 0;
   const exposure = INCIDENT_EXPOSURE[location] ?? 0.5;
   const roll = r();
   const broken = !doc.error && roll < level * exposure;
@@ -741,7 +741,7 @@ function certStatus(
 
 function dnsAnswers(host: string): string[] {
   if (host === 'harborline.example.com') return [...LB_IPS];
-  if (host.endsWith('harborline.example.com')) return [LB_IPS[0]];
+  if (host.endsWith('.harborline.example.com')) return [LB_IPS[0]];
   return [`198.51.100.${10 + (hashString(host) % 200)}`];
 }
 
