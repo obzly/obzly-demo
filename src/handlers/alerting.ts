@@ -180,6 +180,8 @@ function applyRule(projectId: string, request: RuleRequest): Omit<AlertRule, 'id
     description: (request.description ?? '').trim().slice(0, 4000),
     lastError: '',
     channelIds,
+    // Not sent: an update keeps the rule's setting.
+    ...(request.groupAlerts === undefined ? {} : { groupAlerts: request.groupAlerts }),
   };
 }
 
@@ -210,6 +212,7 @@ function withEval(stored: AlertRule, now = Date.now()): AlertRule {
     ...stored,
     severity: stored.severity ?? normalizeSeverity(stored.labels?.severity),
     description: stored.description ?? '',
+    groupAlerts: stored.groupAlerts ?? true,
   };
   const createdAt = new Date(ruleCreatedAt(rule, now)).toISOString();
   if (!rule.enabled) return { ...rule, createdAt };

@@ -1,8 +1,9 @@
 // Synthetics: monitors, destinations, probe groups, maintenance windows,
-// YAML import/export and "Run test". Config is stored like any demo
+// YAML import/export, "Run test" and browser runs' screenshots. Config is stored like any demo
 // change (localStorage); results come from ../gen/synthetics, which also
 // registers the synthetics_* metrics the charts query.
 import type {
+  Assertion,
   CheckAlerts,
   CheckRequest,
   CheckView,
@@ -13,6 +14,7 @@ import type {
   MaintenanceSchedule,
   Probe,
   ProbeMember,
+  RunResult,
   TestRequest,
   TestRun,
 } from '../../entity/synthetics';
@@ -24,14 +26,23 @@ import {
   windowView,
   withOverride,
 } from '../gen/maintenance';
-import { type SimCheck, locationsOf, simulate } from '../gen/synthetics';
+import { parseShot, screenshotJpeg, screenshotSvg } from '../gen/screenshot';
+import {
+  type SimCheck,
+  defaultTimeout,
+  hasBrowser,
+  locationsOf,
+  simulate,
+} from '../gen/synthetics';
 import { type FileMonitor, type FileWindow, exportFile, parseFile } from '../gen/syntheticsYaml';
 import { text } from '../lib/http';
 import { hashString, hex, mix, rng, uuidFrom } from '../lib/rng';
 import { DemoError, type DemoRequest, type Router } from '../router';
 import { cloudConnections } from '../seed/inventory';
 import {
+  BROWSER_VERSION,
   DEMO_SITE_ID,
+  PROBE_VERSION,
   type StoredCheck,
   type StoredProbe,
   type StoredWindow,
@@ -71,9 +82,33 @@ function enabledChecksAt(location: string): number {
     .length;
 }
 
+// A group added in the demo connects as if its command had been run: the probe
+// after a few seconds, then its browser once it has tested itself.
+export const CONNECT_AFTER = 8_000;
+export const BROWSER_AFTER = 16_000;
+
+function membersOf(probe: StoredProbe, now: number): StoredProbe['members'] {
+  if (!probe.created) return probe.members;
+  const age = now - Date.parse(probe.createdAt);
+  if (age < CONNECT_AFTER) return [];
+  return [
+    {
+      name: `${probe.location}-host-1`,
+      version: PROBE_VERSION,
+      firstSeenDays: (age - CONNECT_AFTER) / DAY,
+      browsers: [
+        age < BROWSER_AFTER
+          ? { name: 'chromium', problem: 'starting' }
+          : { name: 'chromium', version: BROWSER_VERSION },
+      ],
+    },
+  ];
+}
+
 export function probeView(probe: StoredProbe, now = Date.now()): Probe {
   const total = probe.created ? 0 : enabledChecksAt(probe.location);
-  const recent = probe.members.filter((member) => now - lastSeen(member, now) < DAY);
+  const all = membersOf(probe, now);
+  const recent = all.filter((member) => now - lastSeen(member, now) < DAY);
   const live = recent.filter((member) => now - lastSeen(member, now) < MINUTE);
   const members: ProbeMember[] = recent.map((member) => {
     const isLive = now - lastSeen(member, now) < MINUTE;
@@ -84,9 +119,11 @@ export function probeView(probe: StoredProbe, now = Date.now()): Probe {
       firstSeen: new Date(now - member.firstSeenDays * DAY).toISOString(),
       lastSeenAt: new Date(lastSeen(member, now)).toISOString(),
       live: isLive,
+      browser: (member.browsers ?? []).some((browser) => browser.version && !browser.problem),
+      browsers: member.browsers ?? [],
     };
   });
-  const latest = Math.max(...probe.members.map((member) => lastSeen(member, now)), -Infinity);
+  const latest = Math.max(...all.map((member) => lastSeen(member, now)), -Infinity);
   const newest = [...members].sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt))[0];
   const online = Number.isFinite(latest) && now - latest < ONLINE_WITHIN;
   return {
@@ -100,6 +137,7 @@ export function probeView(probe: StoredProbe, now = Date.now()): Probe {
     online,
     checks: total,
     members,
+    browser: members.some((member) => member.live && member.browser),
   };
 }
 
@@ -120,11 +158,20 @@ function placeholders(definition: Definition): string[] {
   return [...names].sort();
 }
 
+/** A browser monitor's locations without a live probe that has a browser. */
+function noBrowserAt(check: StoredCheck): string[] {
+  const all = probes.all();
+  const served = new Set(all.filter(hasBrowser).map((probe) => probe.location));
+  if (check.locations.length) return check.locations.filter((location) => !served.has(location));
+  return served.size ? [] : [...new Set(all.map((probe) => probe.location))];
+}
+
 export function checkView(check: StoredCheck): CheckView {
   const { destinationId, storedSecrets, ...rest } = check;
   const destination = destinations.get(destinationId);
   return {
     ...rest,
+    ...(check.type === 'browser' ? { noBrowserAt: noBrowserAt(check) } : {}),
     destination: {
       id: destinationId,
       name: destination?.name ?? '',
@@ -150,9 +197,8 @@ function normalizeDefinition(input: Definition | undefined, intervalSeconds: num
   definition.type = String(definition.type ?? '')
     .trim()
     .toLowerCase() as Definition['type'];
-  const multi = definition.type === 'multi';
-  const max = multi ? 120 : 60;
-  definition.timeoutSeconds ||= multi ? 60 : 10;
+  const max = definition.type === 'multi' ? 120 : 60;
+  definition.timeoutSeconds ||= defaultTimeout(definition.type);
   if (definition.timeoutSeconds < 1 || definition.timeoutSeconds > max) {
     bad(`timeout must be between 1s and ${max}s`);
   }
@@ -164,7 +210,23 @@ function normalizeDefinition(input: Definition | undefined, intervalSeconds: num
     bad('retries must be between 0 and 2');
   }
   const target = (definition.target ?? '').trim();
+  if (definition.type !== 'browser' && definition.browser) {
+    bad('browser options apply to browser checks only');
+  }
+  for (const assertion of definition.assertions ?? []) {
+    const problem = assertionProblem(definition.type, assertion);
+    if (problem) bad(problem);
+  }
   switch (definition.type) {
+    case 'browser': {
+      const request = definition.request;
+      if (!request?.url?.trim()) return bad('request.url is required');
+      request.url = request.url.trim();
+      request.method = (request.method || 'GET').toUpperCase();
+      const problem = browserProblem(definition);
+      if (problem) bad(problem);
+      return definition;
+    }
     case 'http': {
       const request = definition.request;
       if (!request?.url?.trim()) return bad('request.url is required');
@@ -192,7 +254,9 @@ function normalizeDefinition(input: Definition | undefined, intervalSeconds: num
       break;
     }
     default:
-      bad(`type must be one of http, multi, tls, tcp, dns, icmp (got "${definition.type}")`);
+      bad(
+        `type must be one of http, browser, multi, tls, tcp, dns, icmp (got "${definition.type}")`,
+      );
   }
   if (target) definition.target = target;
   return definition;
@@ -216,8 +280,10 @@ function fromRequest(request: CheckRequest, existing?: StoredCheck): StoredCheck
     .all()
     .find((c) => c.name.toLowerCase() === name.toLowerCase() && c.id !== existing?.id);
   if (clash) conflict(`a monitor named "${name}" already exists`);
-  const intervalSeconds = request.intervalSeconds || 180;
-  if (intervalSeconds < 30) bad('interval must be at least 30s');
+  const browser = request.definition?.type === 'browser';
+  const intervalSeconds = request.intervalSeconds || (browser ? 300 : 180);
+  const minimum = browser ? 60 : 30;
+  if (intervalSeconds < minimum) bad(`interval must be at least ${minimum}s`);
   if ((request.downLocations ?? 0) < 0) bad("down_locations can't be negative");
   if (!destinations.get(request.destinationId)) bad('pick where results go (a destination)');
   const definition = normalizeDefinition(request.definition, intervalSeconds);
@@ -266,6 +332,55 @@ function freeName(base: string): string {
     const name = base.replace(/\(copy\)$/, `(copy ${i})`);
     if (!taken.has(name.toLowerCase())) return name;
   }
+}
+
+// --- browser checks -----------------------------------------------------------------
+
+const BROWSER_KINDS = ['load_time_ms', 'lcp_ms', 'cls', 'element', 'text', 'title', 'page_errors'];
+
+/** Which assertions a type takes (spec/validate.go). */
+function assertionProblem(type: string, a: Assertion): string | undefined {
+  if (BROWSER_KINDS.includes(a.kind)) {
+    if (type !== 'browser') return `${a.kind} assertions apply to browser checks only`;
+    if (['load_time_ms', 'lcp_ms'].includes(a.kind) && !(a.number && a.number > 0)) {
+      return `${a.kind} needs below: <milliseconds>`;
+    }
+    if (a.kind === 'cls' && !(a.number && a.number > 0)) {
+      return 'cls needs below: <score>, e.g. 0.1';
+    }
+    if (a.kind === 'element' && !a.path?.trim()) return 'element path is required';
+    if ((a.kind === 'text' || a.kind === 'title') && !a.value) {
+      return `${a.kind} contains needs a text`;
+    }
+    return undefined;
+  }
+  if (type !== 'browser' || a.kind === 'status') return undefined;
+  return a.kind === 'response_time_ms'
+    ? 'browser checks use load_time_ms instead of response_time_ms'
+    : `${a.kind} assertions don't apply to browser checks`;
+}
+
+/** Fills a browser check's options in place, or says what's wrong with it. */
+function browserProblem(definition: Definition): string | undefined {
+  const request = definition.request!;
+  if (request.method !== 'GET' || request.body) {
+    return 'a browser check opens its URL with GET and no body';
+  }
+  if (request.followRedirects === false) return 'a browser check always follows redirects';
+  if (Object.keys(request.headers ?? {}).some((name) => name.toLowerCase() === 'host')) {
+    return "a browser check can't set the Host header";
+  }
+  const options = { ...definition.browser };
+  options.viewport ||= 'desktop';
+  const selector = (options.selector ?? '').trim();
+  options.waitFor ||= selector ? 'selector' : 'load';
+  if (options.waitFor === 'selector') {
+    if (!selector) return 'browser.selector is required';
+    options.selector = selector;
+  } else delete options.selector;
+  definition.browser = options;
+  delete definition.target;
+  return undefined;
 }
 
 // --- import / export ----------------------------------------------------------------
@@ -340,7 +455,7 @@ function describeChanges(old: StoredCheck, next: StoredCheck, secrets: Record<st
     changes.push(`steps ${a.steps?.length ?? 0} → ${b.steps?.length ?? 0}`);
   } else if (json(a.steps) !== json(b.steps)) changes.push('steps changed');
   if (json(a.variables) !== json(b.variables)) changes.push('variables changed');
-  for (const part of ['tls', 'dns', 'icmp'] as const) {
+  for (const part of ['tls', 'dns', 'icmp', 'browser'] as const) {
     if (json(a[part]) !== json(b[part])) changes.push(`${part} options changed`);
   }
   if (placeholders(b).some((name) => secrets[name])) changes.push('secret values updated');
@@ -560,7 +675,9 @@ export const TEST_DELAY_MS = 1_500;
 function startTest(request: TestRequest): TestRun {
   const check = request.check;
   if (!check) return bad('the check to test is required');
-  const definition = normalizeDefinition(check.definition, check.intervalSeconds || 180);
+  const definition = normalizeDefinition(check.definition, check.intervalSeconds || 300);
+  const browser = definition.type === 'browser';
+  if (browser && request.fromControlPlane) bad('browser monitors run on probes only');
   const sim: SimCheck = {
     id: request.checkId ?? uuidFrom(`test:${check.name}`),
     name: (check.name ?? '').trim() || 'Untitled monitor',
@@ -581,6 +698,7 @@ function startTest(request: TestRequest): TestRun {
       .all()
       .map((probe) => probeView(probe, created))
       .filter((probe) => probe.online);
+    const able = online.filter((probe) => !browser || probe.browser);
     const locations = (
       request.locations?.length
         ? request.locations
@@ -588,10 +706,10 @@ function startTest(request: TestRequest): TestRun {
     ).filter((location) => location && location !== 'all');
     if (!locations.length) bad('no probe is online; start one, or test from the control plane');
     tasks = locations.map((location) => {
-      const probe = online.find((p) => p.location === location);
-      return probe
-        ? { id: newId(), location, probe: probe.name, status: 'queued' as const }
-        : { id: newId(), location, probe: '', status: 'no_probe' as const };
+      const probe = able.find((p) => p.location === location);
+      if (probe) return { id: newId(), location, probe: probe.name, status: 'queued' as const };
+      const status = online.some((p) => p.location === location) ? 'no_browser' : 'no_probe';
+      return { id: newId(), location, probe: '', status: status as 'no_browser' | 'no_probe' };
     });
   }
   const run: TestRun = { id, tasks };
@@ -600,22 +718,39 @@ function startTest(request: TestRequest): TestRun {
   return run;
 }
 
-function getTest(id: string, now = Date.now()): TestRun {
+/** A test stores nothing: a failed browser run's picture comes in the result itself. */
+async function withPicture(result: RunResult): Promise<RunResult> {
+  const id = result.browser?.screenshotId;
+  if (!id) return result;
+  const { screenshotId: _id, ...page } = result.browser!;
+  void _id;
+  const screenshot = await screenshotJpeg(parseShot(id, Date.parse(result.startedAt))!);
+  return {
+    ...result,
+    browser: screenshot
+      ? { ...page, screenshot }
+      : { ...page, screenshotNote: "this web browser couldn't draw it" },
+  };
+}
+
+async function getTest(id: string, now = Date.now()): Promise<TestRun> {
   const test = tests.get(id);
   if (!test) return notFound('Test');
-  const tasks = test.run.tasks.map((task, i) => {
-    // Locations answer one after another.
-    const ready = now - test.created >= TEST_DELAY_MS + i * 300;
-    if (task.status !== 'queued' || !ready) return task;
-    const result = simulate(
-      test.check,
-      task.location,
-      task.probe,
-      test.created + 400 + i * 120,
-      rng(mix(hashString(id), hashString(task.location))),
-    );
-    return { ...task, status: 'done' as const, result };
-  });
+  const tasks = await Promise.all(
+    test.run.tasks.map(async (task, i) => {
+      // Locations answer one after another.
+      const ready = now - test.created >= TEST_DELAY_MS + i * 300;
+      if (task.status !== 'queued' || !ready) return task;
+      const result = simulate(
+        test.check,
+        task.location,
+        task.probe,
+        test.created + 400 + i * 120,
+        rng(mix(hashString(id), hashString(task.location))),
+      );
+      return { ...task, status: 'done' as const, result: await withPicture(result) };
+    }),
+  );
   return { id, tasks };
 }
 
@@ -853,6 +988,12 @@ export function register(r: Router) {
     }
     probes.remove(id);
     return { message: 'Probe group deleted' };
+  });
+
+  // A failed browser run's screenshot, kept on the Site for 14 days.
+  r.get('/projects/:id/synthetics/screenshots/:screenshotId', (req) => {
+    const shot = parseShot(req.params.screenshotId) ?? notFound('Screenshot');
+    return new Response(screenshotSvg(shot), { headers: { 'Content-Type': 'image/svg+xml' } });
   });
 
   // Run test.

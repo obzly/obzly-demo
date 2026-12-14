@@ -7,6 +7,7 @@ import type {
   Destination,
   MaintenanceSchedule,
   MaintenanceScope,
+  ProbeBrowser,
 } from '../../entity/synthetics';
 import { uuidFrom } from '../lib/rng';
 import { collection } from '../store';
@@ -23,7 +24,11 @@ export { DEMO_SITE_ID };
 export const seedAnchor = () => Math.floor(Date.now() / DAY) * DAY;
 const daysAgo = (days: number) => new Date(seedAnchor() - days * DAY).toISOString();
 
-export const PROBE_VERSION = '1.0.0';
+export const PROBE_VERSION = '1.3.2';
+/** The Chromium the browser image ships (deploy/probe/compose.browser.yaml). */
+export const BROWSER_VERSION = 'Chrome/160.0.8195.19';
+
+const CHROMIUM: ProbeBrowser[] = [{ name: 'chromium', version: BROWSER_VERSION }];
 
 // --- probe groups -------------------------------------------------------------
 
@@ -34,6 +39,8 @@ export interface StoredMember {
   firstSeenDays: number;
   /** How long ago it was last heard from; undefined = it's live (seconds ago). */
   silentForMs?: number;
+  /** Its browsers: the version, or why it doesn't work. Absent = none. */
+  browsers?: ProbeBrowser[];
 }
 
 export interface StoredProbe {
@@ -55,8 +62,18 @@ const probeSeed = (): StoredProbe[] => [
     description: 'EKS harborline-prod, Dublin (two replicas)',
     createdAt: daysAgo(96),
     members: [
-      { name: 'obzly-probe-6f9c7d8b5-k2xvq', version: PROBE_VERSION, firstSeenDays: 1.4 },
-      { name: 'obzly-probe-6f9c7d8b5-w7mzt', version: PROBE_VERSION, firstSeenDays: 1.4 },
+      {
+        name: 'obzly-probe-6f9c7d8b5-k2xvq',
+        version: PROBE_VERSION,
+        firstSeenDays: 1.4,
+        browsers: CHROMIUM,
+      },
+      {
+        name: 'obzly-probe-6f9c7d8b5-w7mzt',
+        version: PROBE_VERSION,
+        firstSeenDays: 1.4,
+        browsers: CHROMIUM,
+      },
     ],
   },
   {
@@ -65,7 +82,15 @@ const probeSeed = (): StoredProbe[] => [
     location: 'aws-us-east-1',
     description: 'ECS task in N. Virginia',
     createdAt: daysAgo(81),
-    members: [{ name: 'ip-172-31-40-18.ec2.internal', version: PROBE_VERSION, firstSeenDays: 6 }],
+    members: [
+      {
+        name: 'ip-172-31-40-18.ec2.internal',
+        version: PROBE_VERSION,
+        firstSeenDays: 6,
+        // Its browser can't start its sandbox there: browser monitors skip this location.
+        browsers: [{ name: 'chromium', problem: 'sandbox' }],
+      },
+    ],
   },
   {
     id: uuidFrom('probe:aws-ap-southeast-1'),
@@ -76,7 +101,7 @@ const probeSeed = (): StoredProbe[] => [
     members: [
       { name: 'probe-sg-02', version: PROBE_VERSION, firstSeenDays: 0.3 },
       // The instance it replaced: still listed for 24 h, no longer live.
-      { name: 'probe-sg-01', version: '0.58.1', firstSeenDays: 23, silentForMs: 5.2 * HOUR },
+      { name: 'probe-sg-01', version: '1.3.0', firstSeenDays: 23, silentForMs: 5.2 * HOUR },
     ],
   },
   {
@@ -85,7 +110,9 @@ const probeSeed = (): StoredProbe[] => [
     location: 'office-london',
     description: 'Docker on the London office NUC, reaches the VPN',
     createdAt: daysAgo(52),
-    members: [{ name: 'ldn-nuc-01', version: '0.58.1', firstSeenDays: 19 }],
+    members: [
+      { name: 'ldn-nuc-01', version: PROBE_VERSION, firstSeenDays: 19, browsers: CHROMIUM },
+    ],
   },
 ];
 
@@ -301,6 +328,58 @@ const CHECKS: CheckSeed[] = [
         { kind: 'status', op: 'equals', value: '200' },
         { kind: 'response_time_ms', op: 'below', number: 2500 },
         { kind: 'json', op: 'exists', path: '$.results' },
+      ],
+    },
+  },
+  {
+    slug: 'storefront-browser',
+    name: 'Storefront in a browser',
+    type: 'browser',
+    enabled: true,
+    folder: 'Shop',
+    parentIds: [],
+    intervalSeconds: 300,
+    downLocations: 2,
+    locations: ['aws-eu-west-1', 'office-london'],
+    ageDays: 12,
+    definition: {
+      type: 'browser',
+      timeoutSeconds: 30,
+      request: { method: 'GET', url: 'https://www.harborline.example.com/' },
+      browser: { viewport: 'desktop', waitFor: 'selector', selector: '#product-list' },
+      assertions: [
+        { kind: 'status', op: 'equals', value: '200' },
+        { kind: 'element', op: 'exists', path: '#add-to-cart' },
+        { kind: 'title', op: 'contains', value: 'Harborline' },
+        { kind: 'lcp_ms', op: 'below', number: 2500, severity: 'warn' },
+        { kind: 'page_errors', op: 'none' },
+      ],
+    },
+  },
+  {
+    slug: 'checkout-browser',
+    name: 'Checkout page on a phone',
+    type: 'browser',
+    enabled: true,
+    folder: 'Shop/Checkout',
+    parentIds: [],
+    intervalSeconds: 300,
+    downLocations: 1,
+    // us-east-1 has no working browser, so it doesn't run there (the list says so).
+    locations: ['aws-eu-west-1', 'office-london', 'aws-us-east-1'],
+    ageDays: 12,
+    version: 2,
+    definition: {
+      type: 'browser',
+      timeoutSeconds: 30,
+      request: { method: 'GET', url: 'https://www.harborline.example.com/checkout' },
+      browser: { viewport: 'mobile', waitFor: 'load' },
+      assertions: [
+        { kind: 'status', op: 'equals', value: '200' },
+        { kind: 'element', op: 'exists', path: '#place-order' },
+        { kind: 'text', op: 'contains', value: 'Order summary' },
+        { kind: 'lcp_ms', op: 'below', number: 4000, severity: 'warn' },
+        { kind: 'page_errors', op: 'none' },
       ],
     },
   },

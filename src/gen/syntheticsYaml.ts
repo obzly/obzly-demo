@@ -58,8 +58,10 @@ function assertionYaml(a: Assertion): Obj {
   if (a.kind === 'status' && a.op === 'equals' && a.severity !== 'warn') {
     return { status: Number(a.value) };
   }
+  if (a.op === 'none' && a.severity !== 'warn') return { [a.kind]: 'none' };
   const options: Obj = {};
-  if (a.op === 'in') options.in = a.values ?? [];
+  if (a.op === 'none') options.none = true;
+  else if (a.op === 'in') options.in = a.values ?? [];
   else if (a.op === 'below') options.below = a.number ?? 0;
   else if (a.op === 'exists') options.exists = true;
   else options[a.op] = a.value ?? '';
@@ -146,6 +148,14 @@ function monitorYaml(m: FileMonitor): Obj {
   if (d.variables && Object.keys(d.variables).length) out.variables = d.variables;
   if (d.cookies === false) out.cookies = false;
   if (d.steps?.length) out.steps = d.steps.map(stepYaml);
+  if (d.browser) {
+    const browser: Obj = {};
+    if (d.browser.viewport) browser.viewport = d.browser.viewport;
+    if (d.browser.waitFor) browser.wait_for = d.browser.waitFor;
+    if (d.browser.selector) browser.selector = d.browser.selector;
+    if (d.browser.screenshot !== undefined) browser.screenshot = d.browser.screenshot;
+    out.browser = browser;
+  }
   return out;
 }
 
@@ -239,6 +249,7 @@ const MONITOR_FIELDS = new Set([
   'variables',
   'cookies',
   'steps',
+  'browser',
 ]);
 const TOP_FIELDS = new Set(['apiVersion', 'kind', 'prune', 'defaults', 'monitors', 'maintenance']);
 const DEFAULT_FIELDS = new Set([
@@ -286,11 +297,12 @@ function parseAssertion(item: unknown, index: number): Assertion {
   const keys = Object.keys(entry);
   if (keys.length !== 1) throw new Problem('each assertion is one `kind: value` entry');
   const kind = keys[0] as Assertion['kind'];
-  if (!['status', 'response_time_ms', 'header', 'json', 'body'].includes(kind)) {
+  if (!ASSERTION_KINDS.includes(kind)) {
     throw new Problem(`assertion ${index + 1}: unknown kind "${kind}"`);
   }
   const value = entry[kind];
   if (typeof value !== 'object' || value === null) {
+    if (kind === 'page_errors' && value === 'none') return { kind, op: 'none' };
     if (kind !== 'status') throw new Problem(`${kind} needs options, e.g. {below: 800}`);
     return { kind, op: 'equals', value: String(value) };
   }
@@ -330,12 +342,18 @@ function parseAssertion(item: unknown, index: number): Assertion {
         if (option !== true) throw new Problem('exists only supports true');
         op = 'exists';
         break;
+      case 'none':
+        if (option !== true) throw new Problem('none only supports true');
+        op = 'none';
+        break;
       default:
         throw new Problem(`unknown option "${key}"`);
     }
   }
   if (!op) {
-    throw new Problem(`${kind} needs an operator (equals, in, below, contains, matches or exists)`);
+    throw new Problem(
+      `${kind} needs an operator (equals, in, below, contains, matches, exists or none)`,
+    );
   }
   assertion.op = op;
   return assertion;
@@ -359,7 +377,21 @@ function parseRequest(value: unknown): HTTPRequest {
   return request;
 }
 
-const TYPES = ['http', 'multi', 'tls', 'tcp', 'dns', 'icmp'];
+const TYPES = ['http', 'browser', 'multi', 'tls', 'tcp', 'dns', 'icmp'];
+const ASSERTION_KINDS = [
+  'status',
+  'response_time_ms',
+  'header',
+  'json',
+  'body',
+  'load_time_ms',
+  'lcp_ms',
+  'cls',
+  'element',
+  'text',
+  'title',
+  'page_errors',
+];
 const hostPort = /^[^\s:/]+:\d{1,5}$/;
 
 interface Defaults {
@@ -378,12 +410,19 @@ function parseMonitor(raw: Obj, defaults: Defaults): FileMonitor {
   if (name.length > 200) throw new Problem('name is longer than 200 characters');
   const type = asString(raw.type).trim().toLowerCase();
   if (!TYPES.includes(type)) {
-    throw new Problem(`type must be one of http, multi, tls, tcp, dns, icmp (got "${type}")`);
+    throw new Problem(
+      `type must be one of http, browser, multi, tls, tcp, dns, icmp (got "${type}")`,
+    );
   }
-  const intervalSeconds = parseSeconds(raw.interval, 'interval') || defaults.interval || 180;
-  if (intervalSeconds < 30) throw new Problem('interval must be at least 30s');
+  const browser = type === 'browser';
+  const intervalSeconds =
+    parseSeconds(raw.interval, 'interval') || defaults.interval || (browser ? 300 : 180);
+  const minimum = browser ? 60 : 30;
+  if (intervalSeconds < minimum) throw new Problem(`interval must be at least ${minimum}s`);
   const timeoutSeconds =
-    parseSeconds(raw.timeout, 'timeout') || defaults.timeout || (type === 'multi' ? 60 : 10);
+    parseSeconds(raw.timeout, 'timeout') ||
+    defaults.timeout ||
+    (type === 'multi' ? 60 : browser ? 30 : 10);
   const max = type === 'multi' ? 120 : 60;
   if (timeoutSeconds < 1 || timeoutSeconds > max) {
     throw new Problem(`timeout must be between 1s and ${max}s`);
@@ -444,6 +483,28 @@ function parseMonitor(raw: Obj, defaults: Defaults): FileMonitor {
       Object.entries(asObj(raw.variables, 'variables')).map(([k, v]) => [k, String(v)]),
     );
   }
+  if (raw.browser !== undefined) {
+    if (!browser) throw new Problem('browser options apply to browser checks only');
+    const options = asObj(raw.browser, 'browser');
+    known(options, new Set(['viewport', 'wait_for', 'selector', 'screenshot']), 'browser');
+    const viewport = asString(options.viewport).toLowerCase() || 'desktop';
+    if (viewport !== 'desktop' && viewport !== 'mobile') {
+      throw new Problem(`browser.viewport must be desktop or mobile (got "${viewport}")`);
+    }
+    const selector = asString(options.selector).trim();
+    const waitFor = asString(options.wait_for).toLowerCase() || (selector ? 'selector' : 'load');
+    if (waitFor !== 'load' && waitFor !== 'network_idle' && waitFor !== 'selector') {
+      throw new Problem(
+        `browser.wait_for must be load, network_idle or selector (got "${waitFor}")`,
+      );
+    }
+    if (waitFor === 'selector' && !selector) throw new Problem('browser.selector is required');
+    definition.browser = { viewport, waitFor };
+    if (waitFor === 'selector') definition.browser.selector = selector;
+    if (options.screenshot !== undefined) {
+      definition.browser.screenshot = options.screenshot === true;
+    }
+  }
   if (raw.cookies !== undefined) definition.cookies = raw.cookies === true;
   if (raw.steps !== undefined) {
     if (!Array.isArray(raw.steps)) throw new Problem('steps must be a list');
@@ -484,6 +545,10 @@ function parseMonitor(raw: Obj, defaults: Defaults): FileMonitor {
     throw new Problem('steps, variables and cookies apply to multi-step checks only');
   }
   switch (type) {
+    case 'browser':
+      if (!definition.request) throw new Problem('request.url is required');
+      definition.browser ??= { viewport: 'desktop', waitFor: 'load' };
+      break;
     case 'http':
       if (!definition.request) throw new Problem('request.url is required');
       break;

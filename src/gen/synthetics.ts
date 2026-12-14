@@ -9,6 +9,7 @@ import type {
   Assertion,
   AssertionResult,
   AttemptResult,
+  BrowserResult,
   CheckType,
   Definition,
   HTTPRequest,
@@ -35,6 +36,7 @@ import {
   matchAll,
   registerSeriesProvider,
 } from './metricRegistry';
+import { screenshotId } from './screenshot';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -152,13 +154,16 @@ function endpointFor(url: string, method = 'GET'): Endpoint {
   }
   const json = 'application/json; charset=utf-8';
   if (host === 'www.harborline.example.com') {
+    const title = path.startsWith('/checkout')
+      ? 'Checkout - Harborline'
+      : 'Harborline - lanterns, rope and boat things';
     return {
       serverMs: 135,
       bytes: 48_200,
       redirects: path === '/' ? 1 : 0,
       contentType: 'text/html; charset=utf-8',
       ips: LB_IPS,
-      body: '<!doctype html><html lang="en-GB"><head><title>Harborline - lanterns, rope and boat things</title>',
+      body: `<!doctype html><html lang="en-GB"><head><title>${title}</title>`,
     };
   }
   if (host === 'api.harborline.example.com') {
@@ -297,6 +302,20 @@ function describe(a: Assertion): string {
       return a.op === 'exists'
         ? `${a.path ?? ''} exists`
         : `${a.path ?? ''} ${a.op} ${JSON.stringify(a.value ?? '')}`;
+    case 'load_time_ms':
+      return `Page loads in under ${a.number ?? 0} ms`;
+    case 'lcp_ms':
+      return `LCP below ${a.number ?? 0} ms`;
+    case 'cls':
+      return `CLS below ${a.number ?? 0}`;
+    case 'element':
+      return `Element ${a.path ?? ''} exists`;
+    case 'text':
+      return `Page text contains ${JSON.stringify(a.value ?? '')}`;
+    case 'title':
+      return `Title contains ${JSON.stringify(a.value ?? '')}`;
+    case 'page_errors':
+      return 'No uncaught page errors';
   }
 }
 
@@ -495,6 +514,196 @@ function runRequest(
   };
 }
 
+// --- browser runs --------------------------------------------------------------------
+
+const BROWSER_FLAKE_RATE = 0.003;
+
+/** What the page showed, as far as the assertions care. */
+interface PageFacts {
+  status: number;
+  loadMs: number;
+  lcpMs?: number;
+  cls?: number;
+  title: string;
+  /** The page's own content didn't render: elements and text are missing. */
+  broken: boolean;
+  pageErrors: number;
+}
+
+/** A browser check's assertions, as the probe judges them (checks/browser.go). */
+function evaluatePage(assertions: Assertion[] | undefined, page: PageFacts): AssertionResult[] {
+  return (assertions ?? []).map((a) => {
+    const result: AssertionResult = {
+      kind: a.kind,
+      description: describe(a),
+      severity: a.severity === 'warn' ? 'warn' : 'fail',
+      passed: false,
+    };
+    switch (a.kind) {
+      case 'status':
+        result.actual = String(page.status);
+        result.passed =
+          a.op === 'in' ? (a.values ?? []).includes(page.status) : a.value === String(page.status);
+        break;
+      case 'load_time_ms':
+        result.actual = `${Math.round(page.loadMs)} ms`;
+        result.passed = page.loadMs < (a.number ?? Infinity);
+        break;
+      case 'lcp_ms':
+        result.actual = page.lcpMs === undefined ? 'not measured' : `${Math.round(page.lcpMs)} ms`;
+        result.passed = page.lcpMs !== undefined && page.lcpMs < (a.number ?? Infinity);
+        break;
+      case 'cls':
+        result.actual = page.cls === undefined ? 'not measured' : page.cls.toFixed(3);
+        result.passed = page.cls !== undefined && page.cls < (a.number ?? Infinity);
+        break;
+      case 'element':
+        result.passed = !page.broken;
+        if (!result.passed) result.actual = 'not found';
+        break;
+      case 'text':
+        result.passed = !page.broken;
+        result.actual = `${page.broken ? 118 : 2_431} characters of text`;
+        break;
+      case 'title':
+        result.actual = page.title;
+        result.passed = page.title.includes(a.value ?? '');
+        break;
+      case 'page_errors':
+        result.actual = String(page.pageErrors);
+        result.passed = page.pageErrors === 0;
+        break;
+    }
+    return result;
+  });
+}
+
+/**
+ * A page load in the probe's browser. During the incident the checkout page
+ * either loads but can't fetch its order summary, or is a 503 itself.
+ */
+function runPage(
+  check: SimCheck,
+  location: string,
+  t: number,
+  r: Rng,
+  timeoutMs: number,
+  result: RunResult,
+) {
+  const d = check.definition;
+  const url = d.request!.url;
+  const host = hostOf(url);
+  const mobile = d.browser?.viewport === 'mobile';
+  const checkout = url.includes(`${host}/checkout`);
+  const doc = runRequest(
+    { method: 'GET', url },
+    [],
+    location,
+    t,
+    r,
+    true,
+    timeoutMs,
+    false,
+    BROWSER_FLAKE_RATE,
+  );
+  const level = checkout && host.endsWith('harborline.example.com') ? incidentLevel(t) : 0;
+  const exposure = INCIDENT_EXPOSURE[location] ?? 0.5;
+  const roll = r();
+  const broken = !doc.error && roll < level * exposure;
+  const gateway = broken && roll < level * exposure * 0.3;
+  const title = gateway
+    ? '503 Service Temporarily Unavailable'
+    : (/<title>([^<]*)/.exec(doc.endpoint.body)?.[1] ?? host);
+
+  const firstByte = round1(
+    (doc.phases.dns ?? 0) + (doc.phases.connect ?? 0) + (doc.phases.tls ?? 0) + doc.durationMs / 2,
+  );
+  const slow = mobile ? 1.3 : 1;
+  const fcp = round1(firstByte + (260 + 240 * r()) * slow);
+  // Now and then an image is slow to arrive.
+  const lcp = broken ? fcp : round1(fcp + (320 + 520 * r()) * slow + (r() < 0.015 ? 2_200 : 0));
+  const load = round1(lcp + (180 + 420 * r()) * slow + (broken && !gateway ? 1_900 : 0));
+  const cls =
+    Math.round((broken && !gateway ? 0.11 + 0.08 * r() : 0.008 + 0.04 * r()) * 1000) / 1000;
+
+  const page: BrowserResult = {
+    finalUrl: url,
+    viewport: mobile ? 'mobile' : 'desktop',
+  };
+  result.browser = page;
+  result.resolvedIps = doc.endpoint.ips;
+  if (doc.error) {
+    result.error = doc.error;
+    result.reason = doc.reason;
+    result.durationMs = doc.durationMs;
+    result.phasesMs = doc.phases;
+    result.assertions = [];
+    result.status = 'down';
+  } else {
+    const status = gateway ? 503 : 200;
+    const measured = gateway ? firstByte + 190 : load;
+    const transfer = doc.phases.transfer ?? 0;
+    result.durationMs = round1(measured + 140);
+    result.phasesMs = {
+      dns: doc.phases.dns ?? 0,
+      connect: doc.phases.connect ?? 0,
+      tls: doc.phases.tls ?? 0,
+      ttfb: round1(doc.durationMs / 2),
+      transfer,
+      page: round1(Math.max(0, measured - firstByte - transfer)),
+    };
+    result.httpStatus = status;
+    result.responseBytes = gateway ? 96 : doc.bytes;
+    result.redirects = doc.redirects;
+    Object.assign(page, {
+      title,
+      loadMs: Math.round(measured),
+      ttfbMs: Math.round(firstByte),
+      fcpMs: Math.round(gateway ? firstByte + 120 : fcp),
+      lcpMs: Math.round(gateway ? firstByte + 120 : lcp),
+      cls: gateway ? 0 : cls,
+      requests: gateway ? 1 : (checkout ? 24 : 41) + Math.floor(r() * 4),
+    } satisfies Partial<BrowserResult>);
+    if (broken && !gateway) {
+      const quote = 'https://api.harborline.example.com/checkout/quote';
+      page.pageErrorCount = 1;
+      page.pageErrors = [
+        "TypeError: Cannot read properties of undefined (reading 'total') at renderSummary (https://www.harborline.example.com/assets/checkout.js:2:18840)",
+      ];
+      page.consoleErrorCount = 1;
+      page.consoleErrors = [
+        'Failed to load resource: the server responded with a status of 503 ()',
+      ];
+      page.failedRequestCount = 1;
+      page.failedRequests = [{ url: quote, type: 'Fetch', status: 503 }];
+    }
+    result.assertions = evaluatePage(d.assertions, {
+      status,
+      loadMs: measured,
+      lcpMs: page.lcpMs,
+      cls: page.cls,
+      title,
+      broken,
+      pageErrors: page.pageErrorCount ?? 0,
+    });
+    result.status = statusFrom(undefined, result.assertions);
+  }
+  if (url.startsWith('https://') && !doc.error) {
+    result.tls = tlsInfo(host, t);
+    const settled = certStatus(d, result.tls, result.status);
+    result.status = settled.status;
+    result.error ??= settled.error;
+  }
+  if (result.status === 'down' && d.browser?.screenshot !== false) {
+    page.screenshotId = screenshotId({
+      viewport: page.viewport!,
+      kind: doc.error ? 'blank' : gateway ? 'gateway' : broken ? 'app' : 'loaded',
+      t: Math.round(t),
+      url,
+    });
+  }
+}
+
 function tlsInfo(host: string, t: number): TLSInfo {
   const cert = certFor(host);
   const left = daysLeft(cert, t);
@@ -548,7 +757,7 @@ export function simulate(
   r: Rng,
 ): RunResult {
   const d = check.definition;
-  const timeoutMs = (d.timeoutSeconds || (check.type === 'multi' ? 60 : 10)) * 1000;
+  const timeoutMs = (d.timeoutSeconds || defaultTimeout(check.type)) * 1000;
   const result: RunResult = {
     checkId: check.id,
     check: check.name,
@@ -601,6 +810,9 @@ export function simulate(
       }
       break;
     }
+    case 'browser':
+      if (d.request?.url) runPage(check, location, t, r, timeoutMs, result);
+      break;
     case 'multi':
       runSteps(check, location, t, r, timeoutMs, result);
       break;
@@ -691,6 +903,10 @@ export function simulate(
 
 const HTTP_FLAKE_RATE = 0.004;
 
+/** The probe's timeout when a monitor sets none, in seconds. */
+export const defaultTimeout = (type: CheckType) =>
+  type === 'multi' ? 60 : type === 'browser' ? 30 : 10;
+
 /** The probe's failure reason for an error text (checks/reason.go, for the texts used here). */
 function reasonFromText(text: string): string {
   const lower = text.toLowerCase();
@@ -740,7 +956,7 @@ export function simulateRun(
 ): RunResult {
   const d = check.definition;
   const retries = d.retries ?? (check.type === 'multi' ? 0 : 1);
-  const timeoutMs = (d.timeoutSeconds || (check.type === 'multi' ? 60 : 10)) * 1000;
+  const timeoutMs = (d.timeoutSeconds || defaultTimeout(check.type)) * 1000;
   let started = t;
   let result = simulate(check, location, probe, started, r);
   const retried: AttemptResult[] = [];
@@ -910,11 +1126,22 @@ export function summary(result: RunResult): string {
 export const probeForLocation = (location: string): StoredProbe | undefined =>
   probes.all().find((probe) => probe.location === location && !probe.created);
 
-/** Locations a monitor runs from: its list, or every location with a connected probe group. */
-export function locationsOf(check: Pick<StoredCheck, 'locations'>): string[] {
+/** A live instance with a working browser, so the group runs browser monitors. */
+export const hasBrowser = (probe: StoredProbe): boolean =>
+  probe.members.some(
+    (member) =>
+      member.silentForMs === undefined &&
+      member.browsers?.some((browser) => browser.version && !browser.problem),
+  );
+
+/**
+ * Locations a monitor runs from: its list, or every location with a connected
+ * probe group; browser monitors only where a probe has a browser.
+ */
+export function locationsOf(check: Pick<StoredCheck, 'locations' | 'type'>): string[] {
   const live = probes
     .all()
-    .filter((probe) => !probe.created)
+    .filter((probe) => !probe.created && (check.type !== 'browser' || hasBrowser(probe)))
     .map((probe) => probe.location);
   const wanted = check.locations.length ? check.locations : live;
   return [...new Set(wanted)].filter((location) => live.includes(location)).sort();
@@ -997,9 +1224,11 @@ const GAUGES: [string, string, string?][] = [
   ['synthetics_warn', '1 when the run passed with a warning'],
   [
     'synthetics_duration_seconds',
-    'Run time, by phase (total, dns, connect, tls, ttfb, transfer)',
+    'Run time, by phase (total, dns, connect, tls, ttfb, transfer; page for browser runs)',
     's',
   ],
+  ['synthetics_web_vital_seconds', 'Web Vitals of a browser run (lcp, fcp, ttfb)', 's'],
+  ['synthetics_web_vital_cls', 'Cumulative Layout Shift of a browser run'],
   ['synthetics_http_status', 'HTTP status of the response'],
   ['synthetics_response_bytes', 'Response body size', 'By'],
   ['synthetics_redirects', 'Redirects followed'],
@@ -1048,6 +1277,19 @@ function pointsOf(name: string, run: RunResult): { extra: Labels; value: number 
       }
       return out;
     }
+    case 'synthetics_web_vital_seconds': {
+      const vitals = {
+        lcp: run.browser?.lcpMs,
+        fcp: run.browser?.fcpMs,
+        ttfb: run.browser?.ttfbMs,
+      };
+      if (!ok) return [];
+      return Object.entries(vitals).flatMap(([vital, ms]) =>
+        ms === undefined ? [] : [{ extra: { vital }, value: ms / 1000 }],
+      );
+    }
+    case 'synthetics_web_vital_cls':
+      return ok && run.browser?.cls !== undefined ? [{ extra: {}, value: run.browser.cls }] : [];
     case 'synthetics_http_status':
       return run.httpStatus ? [{ extra: {}, value: run.httpStatus }] : [];
     case 'synthetics_response_bytes':
@@ -1132,6 +1374,7 @@ export function syntheticsSeries(
   const out = new Map<string, RawSeries>();
   for (const check of checksForProject(projectId)) {
     if (name.startsWith('synthetics_step_') && check.type !== 'multi') continue;
+    if (name.startsWith('synthetics_web_vital_') && check.type !== 'browser') continue;
     for (const location of locationsOf(check)) {
       const probe = probeForLocation(location);
       if (!probe) continue;
