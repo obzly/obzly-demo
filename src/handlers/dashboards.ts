@@ -1,6 +1,6 @@
 // Dashboards: CRUD, pins, folders, panel queries (logs, spans, metrics and
-// logs_sql panels, one-shot and streamed), the auto-generated Overview and Grafana /
-// OpenObserve import. Saved dashboards live in the demo store.
+// logs_sql panels, one-shot and streamed), the auto-generated Overview and Obzly /
+// Grafana / OpenObserve import. Saved dashboards live in the demo store.
 import type {
   AggregationBucket,
   CreateDashboardRequest,
@@ -130,8 +130,8 @@ export function normalizeSqlPanel(panel: Panel): Panel {
     bad(`a logs_sql panel is a line, rankedList, donut, table or stat panel, not ${panel.type}`);
   }
   const sql = validateSavedSql(panel.sql);
+  // The query stays: it filters which logs the SQL reads (v1.3.3).
   const normalized: Panel = { ...panel, sql };
-  delete normalized.query;
   delete normalized.promQuery;
   delete normalized.groupField;
   delete normalized.bucketMs;
@@ -361,6 +361,7 @@ export async function sqlPanelTable(
     panel.sql ?? '',
     Date.parse(range!.from!),
     Date.parse(range!.to!),
+    panel.query ?? undefined,
   );
   // truncated is omitempty on the server.
   return result.truncated
@@ -708,6 +709,13 @@ export function register(r: Router) {
     ownedDashboard(req.params.pid, req.params.dashboardId);
     const pinned = !!(req.body as { pinned?: boolean } | undefined)?.pinned;
     return dashboards.update(req.params.dashboardId, { isPinned: pinned });
+  });
+
+  r.put(`${base}/:dashboardId/keep-warm`, (req) => {
+    requireProject(req.params.pid);
+    ownedDashboard(req.params.pid, req.params.dashboardId);
+    const keepWarm = !!(req.body as { keepWarm?: boolean } | undefined)?.keepWarm;
+    return dashboards.update(req.params.dashboardId, { keepWarm });
   });
 
   r.put(`${base}/:dashboardId/folder`, (req) => {

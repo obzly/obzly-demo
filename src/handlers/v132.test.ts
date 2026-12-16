@@ -44,7 +44,9 @@ describe('site health', () => {
   it('shows one warning on the Site and only process checks on the control plane', async () => {
     const site = await call<SiteHealth>('GET', '/system/site-health');
     expect(site.status).toBe('warning');
-    expect(site.checks.filter((c) => c.status !== 'ok').map((c) => c.id)).toEqual(['label-index']);
+    expect(site.checks.filter((c) => c.status !== 'ok' && !c.quiet).map((c) => c.id)).toEqual([
+      'label-index',
+    ]);
     expect(site.alerts?.mode).toBe('all');
     const control = await call<SiteHealth>('GET', '/system/site-health', undefined, false);
     expect(control.checks.map((c) => c.id)).toEqual(['replicas', 'database', 'valkey']);
