@@ -19,6 +19,7 @@ import {
   workloadByService,
 } from '../world';
 import { messageFields, sortedJson } from './messageFields';
+import { WAF_PER_SLOT, renderWaf } from './waf';
 
 export const SLOT_MS = 10_000;
 
@@ -953,6 +954,23 @@ const TEMPLATES: Record<string, Template[]> = {
       }),
     },
   ],
+  // AWS WAF in front of the shop. Not a workload, so it has its own draw (wafLogs).
+  'aws-waf': [
+    {
+      id: 'waf.allowed',
+      level: 'info',
+      pattern: '{ "action": "ALLOW", "httpRequest": <*>, "terminatingRuleId": "Default_Action" }',
+      weight: always(92),
+      render: ({ r, t }) => renderWaf(r, t, false),
+    },
+    {
+      id: 'waf.stopped',
+      level: 'warn',
+      pattern: '{ "action": <*>, "httpRequest": <*>, "terminatingRuleId": <*> }',
+      weight: always(8),
+      render: ({ r, t }) => renderWaf(r, t, true),
+    },
+  ],
 };
 
 /** Every template, for Patterns and the SQL demo's fields. */
@@ -997,6 +1015,43 @@ export function slotMean(slot: number, projectId: string): number {
   const t = slot * SLOT_MS;
   const incident = incidentLevel(t);
   return BASE_RATE * (SLOT_MS / 1000) * traffic(t) * (1 + 0.6 * incident) * projectScale(projectId);
+}
+
+/**
+ * One slot's WAF records, production only. They have their own PRNG, so the
+ * services' logs are the same rows they were without them.
+ */
+function wafLogs(slot: number, now: number): GenLog[] {
+  const t0 = slot * SLOT_MS;
+  const r = rng(mix(slot, 4242, 29));
+  const count = poisson(r, WAF_PER_SLOT * traffic(t0));
+  const offsets = Array.from({ length: count }, () => Math.floor(r() * SLOT_MS)).sort(
+    (a, b) => a - b,
+  );
+  const templates = TEMPLATES['aws-waf'];
+  const logs: GenLog[] = [];
+  for (let i = 0; i < count; i++) {
+    const t = t0 + offsets[i];
+    if (t > now) break;
+    const template = weighted(
+      r,
+      templates.map((tpl) => [tpl, tpl.weight(0)] as const),
+    );
+    const rendered = template.render({ r, t, incident: 0, traceId: '' });
+    logs.push({
+      id: `${slot.toString(36)}-w${i.toString(36)}`,
+      projectId: PROJECT_ID,
+      ts: t,
+      timestamp: new Date(t).toISOString(),
+      level: template.level,
+      message: rendered.message,
+      fields: { service_name: 'aws-waf', ...rendered.fields },
+      clientIp: rendered.clientIp,
+      patternHash: patternHashOf(template.id),
+      template: template.id,
+    });
+  }
+  return logs;
 }
 
 const cache = new Map<string, GenLog[]>();
@@ -1065,6 +1120,10 @@ export function slotLogs(slot: number, projectId: string = PROJECT_ID, now = Dat
       log.spanId = spanIdFor(traceId, service);
     }
     logs.push(log);
+  }
+  if (projectId === PROJECT_ID) {
+    logs.push(...wafLogs(slot, now));
+    logs.sort((a, b) => a.ts - b.ts);
   }
   if (t0 + SLOT_MS <= now) {
     if (cache.size > CACHE_LIMIT) cache.clear();
