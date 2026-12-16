@@ -721,6 +721,7 @@ function validateConfig(kind: ChannelKind, config: ChannelConfig) {
 
 /** Template fields channels saved by an older demo lack. */
 const CHANNEL_TEMPLATE_DEFAULTS = {
+  healthAlerts: true,
   useEmoji: true,
   templateOverride: false,
   templateSubject: '',
@@ -1073,6 +1074,8 @@ export function register(r: Router) {
       allProjects,
       projectIds: allProjects ? [] : (request.projectIds ?? []),
       ...(request.scope ? { scope: request.scope } : {}),
+      // Left out keeps the stored choice, on for a new channel.
+      healthAlerts: request.healthAlerts ?? existing?.healthAlerts ?? true,
       updatedAt: new Date().toISOString(),
     };
   };

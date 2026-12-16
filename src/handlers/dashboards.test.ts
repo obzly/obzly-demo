@@ -430,8 +430,9 @@ describe('logs_sql panels', () => {
     })) as Dashboard;
     const panel = saved.tabs[0].panels[0];
     expect(panel.sql).toBe('SELECT level, count(*) AS lines FROM logs GROUP BY 1');
+    // The query is the panel's filter on which logs the SQL reads.
+    expect(panel.query).toBeDefined();
     for (const field of [
-      'query',
       'promQuery',
       'groupField',
       'bucketMs',

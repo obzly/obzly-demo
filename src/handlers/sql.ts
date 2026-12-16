@@ -3,10 +3,12 @@
 // with the backend's columns (backend/internal/features/logs/querier/sql.go):
 // timestamp, level, message, client_ip, trace_id, span_id, fields (JSON text).
 // logs_sql dashboard panels and alert rules run their SQL here too (runSql).
+import type { QueryNode } from '../../entity/query';
 import type { ExecuteSQLQueryRequest } from '../../entity/query';
 import { type GenLog, walkLogs } from '../gen/logs';
 import { type DuckConnection, type DuckDatabase, startDuckDB } from '../lib/duckdb';
 import { goDuration } from '../lib/http';
+import { matcher } from '../query/evalNode';
 import { DemoError, type Router } from '../router';
 import { requireProject } from './bootstrap';
 
@@ -101,12 +103,22 @@ export function validateSavedSql(sql: unknown): string {
   return trimmed;
 }
 
-async function prepareTable(conn: Conn, db: Db, projectId: string, from: number, to: number) {
+async function prepareTable(
+  conn: Conn,
+  db: Db,
+  projectId: string,
+  from: number,
+  to: number,
+  filter?: QueryNode,
+) {
   // Re-running a query on the same range reuses the table (rounded to 10 s).
-  const key = `${projectId}:${Math.floor(from / 10_000)}:${Math.floor(to / 10_000)}`;
+  const range = `${Math.floor(from / 10_000)}:${Math.floor(to / 10_000)}`;
+  const key = `${projectId}:${range}:${JSON.stringify(filter ?? null)}`;
   if (key === loadedKey) return;
   const lines: string[] = [];
+  const matches = matcher(filter);
   walkLogs(projectId, from, to, 'desc', (log: GenLog) => {
+    if (!matches(log)) return true;
     lines.push(
       JSON.stringify({
         ts: log.ts,
@@ -184,13 +196,20 @@ let queue: Promise<unknown> = Promise.resolve();
 
 /**
  * Runs one validated statement over the project's logs in [from, to] (epoch
- * ms): SQL mode, logs_sql dashboard panels and logs_sql alert rules.
+ * ms): SQL mode, logs_sql dashboard panels and logs_sql alert rules. A panel's
+ * filter limits which logs the table holds (v1.3.3).
  */
-export function runSql(projectId: string, sql: string, from: number, to: number) {
+export function runSql(
+  projectId: string,
+  sql: string,
+  from: number,
+  to: number,
+  filter?: QueryNode,
+) {
   const statement = validateSql(sql);
   const run = queue.then(async (): Promise<SqlResult> => {
     const { db, conn } = await loadEngine();
-    await prepareTable(conn, db, projectId, from, to);
+    await prepareTable(conn, db, projectId, from, to, filter);
     let table;
     try {
       table = await conn.query(statement);

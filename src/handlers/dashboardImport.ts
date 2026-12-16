@@ -1,4 +1,5 @@
-// Grafana and OpenObserve dashboard import for the demo. Goes a bit further
+// Dashboard import for the demo: Obzly's own export (v1.3.3) comes across whole.
+// Grafana and OpenObserve go a bit further
 // than layout and types: Prometheus targets become metrics panels (Grafana
 // variables rewritten to ${var}), Loki stream selectors and OpenObserve
 // filters become logs queries, rows/tabs become tabs and simple variables
@@ -563,6 +564,27 @@ function importOpenObserve(doc: Json): ImportResult {
   };
 }
 
+// --- Obzly ------------------------------------------------------------------------------------
+
+/** An Export from Obzly: everything comes across, like the backend's import_obzly. */
+function importObzly(doc: Json): ImportResult {
+  if (!Array.isArray(doc.tabs)) {
+    throw new DemoError(
+      400,
+      "failed to parse dashboard JSON: this isn't an Obzly dashboard export: it has no tabs",
+    );
+  }
+  const newer =
+    "This export comes from a newer Obzly: settings this version doesn't know were left out.";
+  return {
+    title: str(doc.title).trim() || 'Imported dashboard',
+    description: str(doc.description),
+    tabs: doc.tabs as Tab[],
+    variables: arr(doc.variables) as Variable[],
+    warnings: num(doc.obzlyDashboard) > 1 ? [newer] : [],
+  };
+}
+
 // --- entry ------------------------------------------------------------------------------------
 
 export function importDashboard(format: string, json: string): ImportResult {
@@ -572,7 +594,7 @@ export function importDashboard(format: string, json: string): ImportResult {
       `the dashboard JSON can't be larger than ${MAX_IMPORT_BYTES >> 20} MiB`,
     );
   }
-  if (format !== 'grafana' && format !== 'openobserve') {
+  if (format !== 'obzly' && format !== 'grafana' && format !== 'openobserve') {
     throw new DemoError(400, `unsupported import format "${format}"`);
   }
   let doc: unknown;
@@ -587,5 +609,6 @@ export function importDashboard(format: string, json: string): ImportResult {
   if (!isObject(doc)) {
     throw new DemoError(400, 'failed to parse dashboard JSON: expected a JSON object');
   }
+  if (format === 'obzly') return importObzly(doc);
   return format === 'grafana' ? importGrafana(doc) : importOpenObserve(doc);
 }

@@ -1,5 +1,6 @@
 // Settings -> Health: Obzly's own checks on a deployment. The Site is healthy
-// but for one warning (a project near its metric label limit); the control
+// but for a project near its metric label limit, and a Valkey blip that doesn't
+// alert (v1.3.3); the control
 // plane checks only its own processes. Which channels hear of a failing check
 // is saved in the browser.
 import type {
@@ -28,7 +29,12 @@ const sharedChannels = () =>
   channels
     .all()
     .filter((channel) => channel.allProjects)
-    .map(({ id, name, kind }) => ({ id, name, kind }))
+    .map(({ id, name, kind, healthAlerts }) => ({
+      id,
+      name,
+      kind,
+      healthAlerts: healthAlerts !== false,
+    }))
     .sort((a, b) => a.name.localeCompare(b.name));
 
 function alertSettings(): HealthAlertSettings {
@@ -56,7 +62,14 @@ const PROCESS_CHECKS = [
 
 function siteChecks(): HealthCheck[] {
   return [
-    ...PROCESS_CHECKS,
+    ...PROCESS_CHECKS.filter((check) => check.id !== 'valkey'),
+    {
+      id: 'valkey',
+      title: 'Valkey',
+      status: 'warning',
+      detail: 'Unreachable for 1 of the last 10 minutes, reachable now',
+      quiet: true,
+    },
     ok('ingest', 'Ingest', '48210 requests in the last 10 minutes, none lost'),
     ok('queries', 'Queries', '312 in the last 10 minutes, 0 failed'),
     ok('ingest-buffer', 'Ingest buffer', '1% full at most'),
@@ -137,7 +150,11 @@ export function register(r: Router) {
       throw new DemoError(400, 'mode must be all, custom or none');
     }
     const channelIds = body.mode === 'custom' ? [...new Set(body.channelIds ?? [])] : [];
-    const known = new Set(sharedChannels().map((channel) => channel.id));
+    const known = new Set(
+      sharedChannels()
+        .filter((channel) => channel.healthAlerts)
+        .map((channel) => channel.id),
+    );
     if (channelIds.some((id) => !known.has(id))) {
       throw new DemoError(400, "a chosen channel doesn't exist or isn't available to all projects");
     }
