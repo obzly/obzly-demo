@@ -289,6 +289,27 @@ export function ingestionStatus(projectId: string, now = Date.now()): IngestionS
         ],
       ),
     );
+    // AWS WAF in front of the shop, read by a collector from CloudWatch Logs.
+    sources.push(
+      source(
+        now,
+        {
+          id: sourceId('service\n\naws-waf\n'),
+          name: 'aws-waf',
+          identifiedBy: 'service',
+          dataSource: 'aws-waf',
+          location: { serviceName: 'aws-waf' },
+        },
+        [
+          {
+            signal: 'logs',
+            perMinute: logsPerMinute.get('aws-waf') ?? 0,
+            firstSeen: since,
+            lastSeen: recent(57),
+          },
+        ],
+      ),
+    );
     // The VM itself: host metrics from its collector.
     sources.push(
       source(

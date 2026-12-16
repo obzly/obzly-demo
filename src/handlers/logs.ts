@@ -235,7 +235,10 @@ export function aggregateLogPanel(
     if (bucketStart > bucketEnd) continue;
     const firstSlot = slotOf(bucketStart);
     const lastSlot = slotOf(bucketEnd);
-    const step = Math.max(1, Math.floor((lastSlot - firstSlot + 1) / 24));
+    // A single total reads every slot up to an hour, so tiles over rare lines (WAF
+    // blocks) agree with the time series beside them.
+    const samples = timeless ? 360 : 24;
+    const step = Math.max(1, Math.floor((lastSlot - firstSlot + 1) / samples));
     let sampledMean = 0;
     let fullMean = 0;
     for (let s = firstSlot; s <= lastSlot; s++) fullMean += slotMean(s, projectId);
@@ -539,6 +542,7 @@ export function register(r: Router) {
         };
         for (const v of sample[normalized] ?? []) candidates.set(v, now - (v.length % 7) * 60_000);
       }
+      if (normalized === 'service_name') candidates.set('aws-waf', now - 30_000);
       if (normalized === 'service_name')
         candidates.set(
           'nightly-export',
