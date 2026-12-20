@@ -2845,6 +2845,188 @@ const claudeFamily: Family = {
 };
 
 // ---------------------------------------------------------------------------
+// AI: LLM apps' gen_ai metrics, LiteLLM, Codex and Gemini CLI, Amazon Bedrock
+// (CloudWatch) and Azure OpenAI (Azure Monitor), for the v1.3.4 templates.
+// ---------------------------------------------------------------------------
+
+const LLM_METRIC_MODELS = [
+  { service: 'support-assistant', model: 'claude-sonnet-4-5', perSec: 0.0065, seconds: 4.2 },
+  { service: 'support-assistant', model: 'gpt-4.1-mini', perSec: 0.013, seconds: 1.9 },
+  { service: 'catalog', model: 'claude-haiku-4-5', perSec: 0.0045, seconds: 1.4 },
+  { service: 'litellm-proxy', model: 'gpt-6.1-sol', perSec: 0.004, seconds: 3.1 },
+];
+const SECONDS_BUCKETS = [0.25, 0.5, 1, 2.5, 5, 10, 20, 40, Infinity];
+const CODER_METRICS = [
+  { agent: 'codex', email: 'priya.natarajan@harborline.example.com', model: 'gpt-6.1-sol' },
+  { agent: 'codex', email: 'sam.okafor@harborline.example.com', model: 'gpt-6.1-sol' },
+  { agent: 'gemini', email: 'marco.bianchi@harborline.example.com', model: 'gemini-2.5-pro' },
+  { agent: 'gemini', email: 'jules.moreau@harborline.example.com', model: 'gemini-2.5-flash' },
+];
+const BEDROCK_MODELS = [
+  { id: 'eu.anthropic.claude-sonnet-4-5-20250929-v1:0', calls: 42, ms: 3600 },
+  { id: 'eu.anthropic.claude-haiku-4-5-20251001-v1:0', calls: 118, ms: 1100 },
+  { id: 'eu.amazon.nova-lite-v1:0', calls: 64, ms: 700 },
+];
+const AZURE_DEPLOYMENTS = [
+  { name: 'support-gpt-4-1-mini', requests: 4.2, ms: 820 },
+  { name: 'search-embeddings', requests: 9.5, ms: 90 },
+];
+
+const aiFamily: Family = {
+  prodOnly: true,
+  metrics: [
+    ...histogram('gen_ai_client_operation_duration', 'Duration of GenAI client calls', 's'),
+    m('gen_ai_client_token_usage_sum', 'histogram', 'Tokens used per GenAI call', 'tokens'),
+    m('gen_ai_client_token_usage_count', 'histogram', 'Tokens used per GenAI call', 'tokens'),
+    ...histogram('gen_ai_server_time_to_first_token', 'Time to the first token', 's'),
+    m('gen_ai_usage_cost', 'counter', 'LiteLLM spend', 'USD'),
+    m('codex_turn_token_usage', 'counter', 'Codex CLI tokens', 'tokens'),
+    m('codex_turn_cost_microusd', 'counter', "Codex CLI's own cost estimate", 'microUSD'),
+    m('gemini_cli_token_usage', 'counter', 'Gemini CLI tokens', 'tokens'),
+    m('gemini_cli_session_count', 'counter', 'Gemini CLI sessions', 'count'),
+    m('gemini_cli_api_request_count', 'counter', 'Gemini CLI API requests', 'count'),
+    m('gemini_cli_lines_changed', 'counter', 'Lines changed by Gemini CLI', 'count'),
+    ...[
+      'Invocations',
+      'InputTokenCount',
+      'OutputTokenCount',
+      'InvocationThrottles',
+      'InvocationClientErrors',
+      'InvocationServerErrors',
+      'InvocationLatency',
+      'TimeToFirstToken',
+      'CacheReadInputTokenCount',
+      'CacheWriteInputTokenCount',
+    ].map((name) => m(`AWS_Bedrock_${name}`, 'gauge', `CloudWatch AWS/Bedrock ${name}`)),
+    m('azure_azureopenairequests_total', 'gauge', 'Azure OpenAI requests'),
+    m('azure_processedprompttokens_total', 'gauge', 'Azure OpenAI prompt tokens'),
+    m('azure_generatedtokens_total', 'gauge', 'Azure OpenAI generated tokens'),
+    m('azure_azureopenaitimetoresponse_average', 'gauge', 'Azure OpenAI time to response', 'ms'),
+    m(
+      'azure_azureopenainormalizedttftinms_average',
+      'gauge',
+      'Azure OpenAI time to first token',
+      'ms',
+    ),
+  ],
+  build(_ctx, sink) {
+    const resets = [COUNTER_EPOCH];
+    const counter = (name: string, labels: Labels, perSec: number, integer = true) => {
+      const seed = hashString(`${name}|${JSON.stringify(labels)}`);
+      sink.add(name, labels, (ts) =>
+        counterValues(basesFor(seed, ts, resets), { a: perSec }, integer),
+      );
+    };
+    const latency = (name: string, labels: Labels, perSec: number, median: number, sigma = 0.6) => {
+      counter(`${name}_count`, labels, perSec, false);
+      counter(`${name}_sum`, labels, perSec * lognormalMean(median, sigma), false);
+      for (const le of SECONDS_BUCKETS)
+        counter(
+          `${name}_bucket`,
+          { ...labels, le: le === Infinity ? '+Inf' : String(le) },
+          perSec * lognormalCdf(le, median, sigma),
+          false,
+        );
+    };
+    for (const llm of LLM_METRIC_MODELS) {
+      const base: Labels = { service_name: llm.service, gen_ai_request_model: llm.model };
+      latency('gen_ai_client_operation_duration', base, llm.perSec, llm.seconds);
+      latency(
+        'gen_ai_client_operation_duration',
+        { ...base, error_type: 'rate_limit_error' },
+        llm.perSec * 0.012,
+        0.2,
+      );
+      latency('gen_ai_server_time_to_first_token', base, llm.perSec, llm.seconds / 6, 0.4);
+      for (const [type, tokens] of [
+        ['input', 3200],
+        ['output', 340],
+      ] as const) {
+        const labels = { ...base, gen_ai_token_type: type };
+        counter('gen_ai_client_token_usage_sum', labels, llm.perSec * tokens, false);
+        counter('gen_ai_client_token_usage_count', labels, llm.perSec);
+      }
+    }
+    counter('gen_ai_usage_cost', { service_name: 'litellm-proxy' }, 0.00011, false);
+    for (const c of CODER_METRICS) {
+      const base: Labels = { user_email: c.email, model: c.model };
+      if (c.agent === 'codex') {
+        for (const [type, rate] of [
+          ['input', 90],
+          ['cached_input', 55],
+          ['output', 7],
+          ['reasoning_output', 3],
+        ] as const)
+          counter('codex_turn_token_usage', { ...base, token_type: type }, rate);
+        counter('codex_turn_cost_microusd', base, 160);
+      } else {
+        for (const [type, rate] of [
+          ['input', 70],
+          ['output', 6],
+          ['thought', 2],
+          ['cache', 30],
+        ] as const)
+          counter('gemini_cli_token_usage', { ...base, type }, rate);
+        counter('gemini_cli_session_count', { user_email: c.email }, 0.00004);
+        counter('gemini_cli_api_request_count', { ...base, status_code: '200' }, 0.006);
+        counter('gemini_cli_api_request_count', { ...base, status_code: '429' }, 0.00012);
+        counter('gemini_cli_lines_changed', { user_email: c.email, type: 'added' }, 0.02);
+        counter('gemini_cli_lines_changed', { user_email: c.email, type: 'removed' }, 0.007);
+      }
+    }
+
+    // CloudWatch and Azure Monitor report one value per 5 minutes. Sums are
+    // spread over the samples in that time, so sum_over_time adds up.
+    const gaugeAt = (name: string, labels: Labels, perPeriod: number, additive: boolean) => {
+      const seed = hashString(`${name}|${JSON.stringify(labels)}`);
+      sink.add(name, labels, (ts) => {
+        const step = ts.length > 1 ? ts[1] - ts[0] : SCRAPE_MS;
+        return ts.map((t) => {
+          const noise = 0.75 + unit(seed, Math.floor(t / (5 * MINUTE))) * 0.5;
+          return additive
+            ? (perPeriod * loadAt(t) * noise * step) / (5 * MINUTE)
+            : perPeriod * noise;
+        });
+      });
+    };
+    for (const model of BEDROCK_MODELS) {
+      const sum = (metric: string, per: number) =>
+        gaugeAt(`AWS_Bedrock_${metric}`, { ModelId: model.id, stat: 'Sum' }, per, true);
+      sum('Invocations', model.calls);
+      sum('InputTokenCount', model.calls * 2400);
+      sum('OutputTokenCount', model.calls * 310);
+      sum('InvocationThrottles', model.calls * 0.006);
+      sum('InvocationClientErrors', model.calls * 0.004);
+      sum('InvocationServerErrors', model.calls * 0.001);
+      sum('CacheReadInputTokenCount', model.calls * 900);
+      sum('CacheWriteInputTokenCount', model.calls * 120);
+      for (const [metric, ms] of [
+        ['InvocationLatency', model.ms],
+        ['TimeToFirstToken', model.ms / 5],
+      ] as const)
+        gaugeAt(`AWS_Bedrock_${metric}`, { ModelId: model.id, stat: 'Average' }, ms, false);
+    }
+    for (const d of AZURE_DEPLOYMENTS) {
+      const labels = { metadata_ModelDeploymentName: d.name };
+      for (const [code, share] of [
+        ['200', 1],
+        ['429', 0.01],
+      ] as const)
+        gaugeAt(
+          'azure_azureopenairequests_total',
+          { ...labels, metadata_StatusCode: code },
+          d.requests * 5 * share,
+          true,
+        );
+      gaugeAt('azure_processedprompttokens_total', labels, d.requests * 5 * 900, true);
+      gaugeAt('azure_generatedtokens_total', labels, d.requests * 5 * 140, true);
+      gaugeAt('azure_azureopenaitimetoresponse_average', labels, d.ms, false);
+      gaugeAt('azure_azureopenainormalizedttftinms_average', labels, d.ms / 4, false);
+    }
+  },
+};
+
+// ---------------------------------------------------------------------------
 // The provider
 // ---------------------------------------------------------------------------
 
@@ -2860,6 +3042,7 @@ const FAMILIES: Family[] = [
   collectorFamily,
   dockerFamily,
   claudeFamily,
+  aiFamily,
 ];
 
 const familyOf = new Map<string, Family>();

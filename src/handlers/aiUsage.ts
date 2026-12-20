@@ -6,6 +6,8 @@ import type {
   AiBudgetStatus,
   AiModelPrice,
   AiModelPriceRequest,
+  AiSettings,
+  AiSettingsRequest,
   AiUsageBreakdownRow,
   AiUsageErrorRow,
   AiUsageOverview,
@@ -13,12 +15,14 @@ import type {
   AiUsageSessionEvent,
   AiUsageTimeseriesPoint,
   AiUsageToolRow,
+  FillCommonPricesRequest,
   LlmBreakdownRow,
   LlmCall,
   LlmGroupBy,
   LlmOverview,
   LlmTimeseriesPoint,
 } from '../../entity/aiUsage';
+import { COMMON_PRICES, COMMON_PRICES_AS_OF } from '../gen/aiPrices';
 import {
   type CcEvent,
   type LlmSpan,
@@ -29,12 +33,15 @@ import {
   quantile,
   sessionById,
 } from '../gen/aiUsage';
+import { agentsOverview, codingAgents, evaluations, keptContent } from '../gen/aiViews';
+import { findLlmCall } from '../gen/traces';
 import { DemoError, type Router } from '../router';
 import { recordAudit } from '../seed/audit';
 import { DAY, HOUR, type When, ago, isoOf } from '../seed/people';
 import { collection, newId } from '../store';
-import { PROJECT_ID } from '../world';
+import { DEMO_USER_ID, PROJECT_ID } from '../world';
 import { requireProject } from './bootstrap';
+import { mcpUsage } from './mcpUsage';
 
 const MAX_BUCKETS = 2000;
 const TARGET_BUCKETS = 60;
@@ -352,26 +359,10 @@ function eventsPage(projectId: string, query: URLSearchParams) {
 
 type PriceRecord = Omit<AiModelPrice, 'seenCalls'> & { createdAt: When; updatedAt: When };
 
-const COMMON_PRICES_AS_OF = '2026-10-27';
-const common = (
-  model: string,
-  inputPerMillion: number,
-  outputPerMillion: number,
-  cachedInputPerMillion: number,
-): AiModelPriceRequest => ({ model, inputPerMillion, outputPerMillion, cachedInputPerMillion });
-const COMMON_PRICES: AiModelPriceRequest[] = [
-  common('claude-opus-4-1*', 15, 75, 1.5),
-  common('claude-sonnet-4-5*', 3, 15, 0.3),
-  common('claude-haiku-4-5*', 1, 5, 0.1),
-  common('gpt-4.1*', 2, 8, 0.5),
-  common('gpt-4.1-mini*', 0.4, 1.6, 0.1),
-  common('gpt-4o-mini*', 0.15, 0.6, 0.075),
-  common('gemini-2.5-pro*', 1.25, 10, 0.125),
-  common('gemini-2.5-flash*', 0.3, 2.5, 0.03),
-];
+const listed = (model: string) => COMMON_PRICES.find((p) => p.model === model)!;
 
-const priceSeed = (index: number, at: When): PriceRecord => ({
-  ...COMMON_PRICES[index],
+const priceSeed = (index: number, model: string, at: When): PriceRecord => ({
+  ...listed(model),
   id: `price-${PROJECT_ID.slice(0, 8)}-${index}`,
   projectId: PROJECT_ID,
   createdAt: at,
@@ -381,10 +372,12 @@ const priceSeed = (index: number, at: When): PriceRecord => ({
 // The models support-assistant and Claude Code use are priced; the embedding
 // model is left unpriced so the "unpriced models" hint shows.
 export const prices = collection<PriceRecord>('aiModelPrices', () => [
-  priceSeed(0, ago(10 * DAY)),
-  priceSeed(1, ago(10 * DAY)),
-  priceSeed(2, ago(10 * DAY)),
-  priceSeed(4, ago(9 * DAY)),
+  priceSeed(0, 'claude-opus-4-1*', ago(10 * DAY)),
+  priceSeed(1, 'claude-sonnet-4-5*', ago(10 * DAY)),
+  priceSeed(2, 'claude-haiku-4-5*', ago(10 * DAY)),
+  priceSeed(4, 'gpt-4.1-mini*', ago(9 * DAY)),
+  priceSeed(5, 'gemini-2.5-pro*', ago(3 * DAY)),
+  priceSeed(6, 'gemini-2.5-flash*', ago(3 * DAY)),
 ]);
 
 const projectPrices = (projectId: string) => prices.find((p) => p.projectId === projectId);
@@ -433,6 +426,7 @@ const toPrice = (p: PriceRecord, seenCalls: number): AiModelPrice => ({
   inputPerMillion: p.inputPerMillion,
   outputPerMillion: p.outputPerMillion,
   cachedInputPerMillion: p.cachedInputPerMillion,
+  cacheWritePerMillion: p.cacheWritePerMillion,
   seenCalls,
 });
 
@@ -476,8 +470,15 @@ function validatePrice(body: unknown): AiModelPriceRequest {
       b.cachedInputPerMillion === null || b.cachedInputPerMillion === undefined
         ? null
         : check(b.cachedInputPerMillion, 'cachedInputPerMillion'),
+    cacheWritePerMillion:
+      b.cacheWritePerMillion === null || b.cacheWritePerMillion === undefined
+        ? null
+        : check(b.cacheWritePerMillion, 'cacheWritePerMillion'),
   };
 }
+
+const priceKey = (p: AiModelPriceRequest) =>
+  [p.inputPerMillion, p.outputPerMillion, p.cachedInputPerMillion, p.cacheWritePerMillion].join();
 
 function requirePrice(projectId: string, id: string) {
   const price = prices.get(id);
@@ -494,6 +495,10 @@ const LLM_GROUPS: Record<LlmGroupBy, (s: LlmSpan) => string> = {
   model: (s) => s.model,
   provider: (s) => s.provider,
   operation: (s) => s.operation,
+  agent: (s) => s.agentName ?? '',
+  user: (s) => s.userId ?? '',
+  customer: (s) => s.customer ?? '',
+  feature: (s) => s.feature ?? '',
 };
 
 type GroupAcc = LlmBreakdownRow & { durations: number[] };
@@ -503,7 +508,11 @@ function llmOverview(projectId: string, query: URLSearchParams): LlmOverview {
   const { from, to } = rangeOf(query);
   const groupBy = (query.get('groupBy') || 'service') as LlmGroupBy;
   const groupOf = LLM_GROUPS[groupBy];
-  if (!groupOf) throw new DemoError(400, 'groupBy must be service, model, provider or operation');
+  if (!groupOf)
+    throw new DemoError(
+      400,
+      'groupBy must be service, model, provider, operation, agent, user, customer or feature',
+    );
   const bucketSeconds = bucketSecondsOf(query, from, to);
   const bucketMs = bucketSeconds * 1000;
   const spans = llmSpansBetween(projectId, from, to);
@@ -520,6 +529,13 @@ function llmOverview(projectId: string, query: URLSearchParams): LlmOverview {
   let errors = 0;
   let cost = 0;
   let latest = 0;
+  let cacheWrites = 0;
+  let savings = 0;
+  let rateLimited = 0;
+  let streamedTokens = 0;
+  let streamedMs = 0;
+  const ttfts: number[] = [];
+  const finishes = new Map<string, number>();
 
   for (const s of spans) {
     durations.push(s.durationMs);
@@ -534,6 +550,16 @@ function llmOverview(projectId: string, query: URLSearchParams): LlmOverview {
     const callCost = price ? priceCost(price, s.inputTokens, s.outputTokens, s.cachedTokens) : 0;
     if (hasTokens && !price) unpriced.add(s.model);
     cost += callCost;
+    cacheWrites += s.cacheWriteTokens ?? 0;
+    if (price && price.cachedInputPerMillion !== null)
+      savings += (s.cachedTokens * (price.inputPerMillion - price.cachedInputPerMillion)) / 1e6;
+    if (/rate_?limit/i.test(s.errorType)) rateLimited++;
+    if (s.ttftMs) {
+      ttfts.push(s.ttftMs);
+      streamedTokens += s.outputTokens;
+      streamedMs += s.durationMs - s.ttftMs;
+    }
+    for (const reason of s.finishReasons) finishes.set(reason, (finishes.get(reason) ?? 0) + 1);
 
     const bucket = Math.floor(s.timestamp / bucketMs) * bucketMs;
     const id = `${bucket}|${s.model}`;
@@ -587,6 +613,15 @@ function llmOverview(projectId: string, query: URLSearchParams): LlmOverview {
       services: services.size,
       costUsd: cost,
       unpricedModels: [...unpriced].sort(),
+      cacheWriteTokens: cacheWrites,
+      cacheSavingsUsd: savings,
+      ttftP50Ms: quantile(ttfts, 0.5),
+      ttftP95Ms: quantile(ttfts, 0.95),
+      outputTokensPerSecond: streamedMs > 0 ? (streamedTokens * 1000) / streamedMs : 0,
+      rateLimited,
+      finishReasons: [...finishes]
+        .map(([reason, calls]) => ({ reason, calls }))
+        .sort((a, b) => b.calls - a.calls),
     },
     timeseries: [...series.values()].sort(
       (a, b) => a.bucket - b.bucket || a.model.localeCompare(b.model),
@@ -606,7 +641,12 @@ function llmCalls(projectId: string, query: URLSearchParams) {
   const { from, to } = rangeOf(query);
   const limit = intParam(query, 'limit', 20, 100);
   const spans = llmSpansBetween(projectId, from, to);
-  const toCall = (s: LlmSpan, kind: LlmCall['kind']): LlmCall => ({ kind, ...s });
+  const toCall = (s: LlmSpan, kind: LlmCall['kind']): LlmCall => ({
+    kind,
+    ...s,
+    ttftMs: s.ttftMs ?? 0,
+    agentName: s.agentName ?? '',
+  });
   return {
     slowest: spans
       .filter((s) => !s.isError)
@@ -655,6 +695,8 @@ export const budgets = collection<BudgetRecord>('aiBudgets', () => [
     thresholds: [50, 80, 100],
     includeClaudeCode: true,
     includeLlmApps: false,
+    alertOnForecast: true,
+    alertOnAnomaly: false,
   }),
   budgetSeed('per-engineer', ago(4 * DAY), {
     name: 'Per engineer weekly',
@@ -665,6 +707,8 @@ export const budgets = collection<BudgetRecord>('aiBudgets', () => [
     thresholds: [60, 100],
     includeClaudeCode: true,
     includeLlmApps: false,
+    alertOnForecast: false,
+    alertOnAnomaly: false,
   }),
   budgetSeed('llm-daily', ago(DAY + 9 * HOUR), {
     name: 'LLM apps daily',
@@ -675,6 +719,8 @@ export const budgets = collection<BudgetRecord>('aiBudgets', () => [
     thresholds: [75, 100],
     includeClaudeCode: false,
     includeLlmApps: true,
+    alertOnForecast: false,
+    alertOnAnomaly: true,
   }),
   budgetSeed('opus-weekly', ago(9 * DAY), {
     name: 'Opus weekly',
@@ -685,6 +731,8 @@ export const budgets = collection<BudgetRecord>('aiBudgets', () => [
     thresholds: [80, 100],
     includeClaudeCode: true,
     includeLlmApps: true,
+    alertOnForecast: true,
+    alertOnAnomaly: true,
   }),
 ]);
 
@@ -861,6 +909,8 @@ function validateBudget(body: unknown): AiBudgetRequest {
     channelIds: b.channelIds ?? [],
     includeClaudeCode: !!b.includeClaudeCode,
     includeLlmApps: !!b.includeLlmApps,
+    alertOnForecast: !!b.alertOnForecast,
+    alertOnAnomaly: !!b.alertOnAnomaly,
   };
 }
 
@@ -870,7 +920,116 @@ function requireBudget(projectId: string, id: string) {
   return budget;
 }
 
+// ---------------------------------------------------------------------------
+// AI settings and kept content (v1.3.4). The demo project keeps content, so
+// the prompts of a call can be opened from LLM apps.
+// ---------------------------------------------------------------------------
+
+type SettingsRecord = Omit<AiSettings, 'updatedAt'> & {
+  id: string;
+  updatedAt: When;
+  /** Content received before this was deleted. */
+  deletedBefore?: number;
+};
+
+export const aiSettings = collection<SettingsRecord>('aiSettings', () => [
+  {
+    id: PROJECT_ID,
+    projectId: PROJECT_ID,
+    captureContent: true,
+    contentSamplePercent: 100,
+    contentRetentionDays: 7,
+    redactContent: true,
+    customerAttribute: 'tenant_id',
+    featureAttribute: 'app_feature',
+    updatedBy: DEMO_USER_ID,
+    updatedAt: ago(6 * DAY),
+  },
+]);
+
+function settingsOf(projectId: string): SettingsRecord {
+  return (
+    aiSettings.get(projectId) ?? {
+      id: projectId,
+      projectId,
+      captureContent: false,
+      contentSamplePercent: 100,
+      contentRetentionDays: 7,
+      redactContent: true,
+      customerAttribute: '',
+      featureAttribute: '',
+      updatedBy: null,
+      updatedAt: ago(14 * DAY),
+    }
+  );
+}
+
+function toSettings(record: SettingsRecord): AiSettings {
+  const settings: Partial<SettingsRecord> = { ...record };
+  delete settings.id;
+  delete settings.deletedBefore;
+  return { ...(settings as Omit<AiSettings, 'updatedAt'>), updatedAt: isoOf(record.updatedAt) };
+}
+
+function saveSettings(projectId: string, patch: Partial<SettingsRecord>): SettingsRecord {
+  const next = { ...settingsOf(projectId), ...patch };
+  if (aiSettings.get(projectId)) aiSettings.update(projectId, next);
+  else aiSettings.insert(next);
+  return next;
+}
+
 export function register(r: Router) {
+  r.get('/projects/:projectId/ai-settings', (req) => {
+    requireProject(req.params.projectId);
+    return toSettings(settingsOf(req.params.projectId));
+  });
+  r.put('/projects/:projectId/ai-settings', (req) => {
+    requireProject(req.params.projectId);
+    const b = (req.body ?? {}) as Partial<AiSettingsRequest>;
+    const percent = Number(b.contentSamplePercent);
+    const days = Number(b.contentRetentionDays);
+    if (!Number.isInteger(percent) || percent < 1 || percent > 100)
+      throw new DemoError(400, 'contentSamplePercent must be between 1 and 100');
+    if (!Number.isInteger(days) || days < 1 || days > 30)
+      throw new DemoError(400, 'contentRetentionDays must be between 1 and 30');
+    const attribute = (value?: string) => (value ?? '').trim().replace(/\./g, '_');
+    const saved = saveSettings(req.params.projectId, {
+      captureContent: !!b.captureContent,
+      contentSamplePercent: percent,
+      contentRetentionDays: days,
+      redactContent: !!b.redactContent,
+      customerAttribute: attribute(b.customerAttribute),
+      featureAttribute: attribute(b.featureAttribute),
+      updatedBy: DEMO_USER_ID,
+      updatedAt: Date.now(),
+    });
+    recordAudit('AI observability settings changed', req.params.projectId);
+    return toSettings(saved);
+  });
+  r.get('/projects/:projectId/ai-content', (req) => {
+    requireProject(req.params.projectId);
+    const settings = settingsOf(req.params.projectId);
+    const call = findLlmCall(req.params.projectId, req.query.get('traceId') ?? '');
+    recordAudit('AI prompts and responses read', req.params.projectId);
+    const kept =
+      settings.captureContent &&
+      call &&
+      call.operation === 'chat' &&
+      call.timestamp > (settings.deletedBefore ?? 0) &&
+      call.timestamp > Date.now() - settings.contentRetentionDays * DAY;
+    return { items: kept ? [keptContent(call)] : [] };
+  });
+  r.delete('/projects/:projectId/ai-content', (req) => {
+    requireProject(req.params.projectId);
+    saveSettings(req.params.projectId, { deletedBefore: Date.now() });
+    recordAudit('AI kept prompts and responses deleted', req.params.projectId);
+    return { message: 'Deleted' };
+  });
+  r.get('/audit-logs/mcp-usage', (req) => {
+    const { from, to } = rangeOf(req.query);
+    return mcpUsage(from, to, req.query.get('all') === 'true');
+  });
+
   // --- Claude Code -----------------------------------------------------------
   r.get('/ai-usage/overview/:projectId', (req) => {
     const current = overview(req.params.projectId, req.query);
@@ -898,6 +1057,33 @@ export function register(r: Router) {
     return { ...current, previous };
   });
   r.get('/ai-usage/llm/calls/:projectId', (req) => llmCalls(req.params.projectId, req.query));
+
+  // --- agents, evaluations and coding agents (v1.3.4) ------------------------
+  r.get('/ai-usage/llm/agents/:projectId', (req) => {
+    requireProject(req.params.projectId);
+    const { from, to } = rangeOf(req.query);
+    const priceOf = pricer(req.params.projectId);
+    return agentsOverview(req.params.projectId, from, to, (call) => {
+      const price = priceOf(call.model);
+      return price
+        ? priceCost(price, call.inputTokens, call.outputTokens, call.cachedTokens)
+        : null;
+    });
+  });
+  r.get('/ai-usage/llm/evaluations/:projectId', (req) => {
+    requireProject(req.params.projectId);
+    const { from, to } = rangeOf(req.query);
+    return evaluations(req.params.projectId, from, to);
+  });
+  r.get('/ai-usage/coding-agents/:projectId', (req) => {
+    requireProject(req.params.projectId);
+    const { from, to } = rangeOf(req.query);
+    const priceOf = pricer(req.params.projectId);
+    return codingAgents(req.params.projectId, from, to, (model, input, output, cached) => {
+      const price = priceOf(model);
+      return price ? priceCost(price, input, output, cached) : null;
+    });
+  });
 
   // --- budgets ---------------------------------------------------------------
   r.get('/projects/:projectId/ai-budgets', (req) => {
@@ -979,27 +1165,58 @@ export function register(r: Router) {
     recordAudit(`AI model price deleted: ${price.model}`, req.params.projectId);
     return { message: 'Model price deleted' };
   });
+  r.get('/projects/:projectId/ai-model-prices/suggested', (req) => {
+    requireProject(req.params.projectId);
+    const have = new Map(
+      projectPrices(req.params.projectId).map((p) => [p.model.toLowerCase(), p]),
+    );
+    return {
+      asOf: COMMON_PRICES_AS_OF,
+      prices: COMMON_PRICES.map((item) => {
+        const own = have.get(item.model.toLowerCase());
+        if (!own) return { ...item, status: 'missing' };
+        const current = {
+          model: own.model,
+          inputPerMillion: own.inputPerMillion,
+          outputPerMillion: own.outputPerMillion,
+          cachedInputPerMillion: own.cachedInputPerMillion,
+          cacheWritePerMillion: own.cacheWritePerMillion,
+        };
+        const same = priceKey(current) === priceKey(item);
+        return { ...item, status: same ? 'same' : 'different', ...(same ? {} : { current }) };
+      }),
+    };
+  });
   r.post('/projects/:projectId/ai-model-prices/fill-common', (req) => {
     const project = requireProject(req.params.projectId);
-    const have = new Set(projectPrices(project.id).map((p) => p.model.toLowerCase()));
+    const { models, update } = (req.body ?? {}) as FillCommonPricesRequest;
+    const have = new Map(projectPrices(project.id).map((p) => [p.model.toLowerCase(), p]));
+    const wanted = models && new Set(models);
     const now = Date.now();
     const added: string[] = [];
+    let updated = 0;
     for (const item of COMMON_PRICES) {
-      if (have.has(item.model.toLowerCase())) continue;
-      prices.insert({
-        ...item,
-        id: newId(),
-        projectId: project.id,
-        createdAt: now,
-        updatedAt: now,
-      });
-      added.push(item.model);
+      if (wanted && !wanted.has(item.model)) continue;
+      const own = have.get(item.model.toLowerCase());
+      if (!own) {
+        prices.insert({
+          ...item,
+          id: newId(),
+          projectId: project.id,
+          createdAt: now,
+          updatedAt: now,
+        });
+        added.push(item.model);
+      } else if (update && wanted && priceKey(own) !== priceKey(item)) {
+        prices.update(own.id, { ...item, updatedAt: now });
+        updated++;
+      }
     }
-    if (added.length)
+    if (added.length || updated)
       recordAudit(
-        `AI model prices: added ${added.length} common models (list as of ${COMMON_PRICES_AS_OF})`,
+        `AI model prices: added ${added.length}, updated ${updated} (list as of ${COMMON_PRICES_AS_OF})`,
         project.id,
       );
-    return { added: added.length, asOf: COMMON_PRICES_AS_OF, models: added };
+    return { added: added.length, updated, asOf: COMMON_PRICES_AS_OF, models: added };
   });
 }

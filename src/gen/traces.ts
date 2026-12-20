@@ -1275,6 +1275,13 @@ function genAiNode(c: Ctx, call: LlmSpan): Node {
   } else {
     attrs.error_type = call.errorType;
   }
+  if (call.agentName) attrs.gen_ai_agent_name = call.agentName;
+  if (call.conversationId) attrs.gen_ai_conversation_id = call.conversationId;
+  if (call.userId) attrs.user_id = call.userId;
+  if (call.customer) attrs.tenant_id = call.customer;
+  if (call.feature) attrs.app_feature = call.feature;
+  if (call.ttftMs) attrs.gen_ai_response_time_to_first_chunk = call.ttftMs / 1000;
+  if (call.cacheWriteTokens) attrs.gen_ai_usage_cache_creation_input_tokens = call.cacheWriteTokens;
   const message = call.isError
     ? call.errorType === 'APITimeoutError'
       ? 'Request timed out.'
