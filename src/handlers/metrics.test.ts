@@ -75,6 +75,9 @@ describe('metrics handlers', () => {
       'claude-haiku-4-5',
       'claude-opus-4-1',
       'claude-sonnet-4-5',
+      'gemini-2.5-flash',
+      'gemini-2.5-pro',
+      'gpt-6.1-sol',
     ]);
     const filtered = (await call('POST', `/metrics/query/label-values/${PROJECT_ID}`, {
       labelName: 'service_name',

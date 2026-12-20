@@ -130,20 +130,17 @@ describe('demo AI observability', () => {
       'GET',
       `/projects/${PROJECT_ID}/ai-model-prices`,
     );
-    expect(before.prices).toHaveLength(4);
+    expect(before.prices).toHaveLength(6);
     expect(before.unpricedModels[0].model).toBe('text-embedding-3-small');
     const filled = await call<FillCommonPricesResponse>(
       router,
       'POST',
       `/projects/${PROJECT_ID}/ai-model-prices/fill-common`,
     );
-    expect(filled.added).toBe(4);
-    await call(router, 'POST', `/projects/${PROJECT_ID}/ai-model-prices`, {
-      model: 'text-embedding-3-small',
-      inputPerMillion: 0.02,
-      outputPerMillion: 0,
-      cachedInputPerMillion: null,
-    });
+    // The rest of the v1.3.4 list, text-embedding-3-small included.
+    expect(filled.added).toBe(filled.models.length);
+    expect(filled.models).toContain('text-embedding-3-small');
+    expect(filled.added).toBeGreaterThan(50);
     const after = await call<AiModelPricesResponse>(
       router,
       'GET',

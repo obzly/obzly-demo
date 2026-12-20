@@ -289,6 +289,36 @@ export function ingestionStatus(projectId: string, now = Date.now()): IngestionS
         ],
       ),
     );
+    // v1.3.4's AI sources: coding agents, the LiteLLM gateway and the cloud
+    // providers' model metrics.
+    for (const [name, dataSource, signal, perMinute, seed] of [
+      ['codex_cli_rs', 'codex-cli', 'logs', 6, 61],
+      ['gemini-cli', 'gemini-cli', 'logs', 4, 63],
+      ['litellm-proxy', 'litellm', 'metrics', 48, 67],
+      ['amazon-bedrock', 'aws-bedrock', 'metrics', 30, 71],
+      ['azure-openai', 'azure-openai', 'metrics', 16, 73],
+    ] as const) {
+      sources.push(
+        source(
+          now,
+          {
+            id: sourceId(`service\n\n${name}\n`),
+            name,
+            identifiedBy: 'service',
+            dataSource,
+            location: { serviceName: name },
+          },
+          [
+            {
+              signal,
+              perMinute: perMinute * traffic(now),
+              firstSeen: now - 9 * DAY,
+              lastSeen: recent(seed),
+            },
+          ],
+        ),
+      );
+    }
     // AWS WAF in front of the shop, read by a collector from CloudWatch Logs.
     sources.push(
       source(

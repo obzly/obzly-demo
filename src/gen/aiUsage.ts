@@ -274,6 +274,14 @@ export interface LlmSpan {
   traceId: string;
   spanId: string;
   serverAddress: string;
+  // v1.3.4: time to first token, cache writes, and who and what the call was for.
+  ttftMs?: number;
+  cacheWriteTokens?: number;
+  agentName?: string;
+  userId?: string;
+  customer?: string;
+  feature?: string;
+  conversationId?: string;
 }
 
 export const LLM_SLOT_MS = MINUTE;
@@ -337,7 +345,52 @@ function span(
     spanId: hex(mix(seed, 5), 16),
     serverAddress: LLM_GATEWAY,
     ...fields,
+    ...callContext(seed, ts, fields),
   };
+}
+
+/** Tenants of the support desk (fictional). */
+export const CUSTOMERS = ['contoso', 'fabrikam', 'northwind', 'tailspin', 'wingtip'] as const;
+
+/** The v1.3.4 attributes of a call, from their own PRNG so the calls stay as they were. */
+function callContext(
+  seed: number,
+  ts: number,
+  call: Pick<LlmSpan, 'service' | 'operation' | 'provider' | 'durationMs' | 'inputTokens'>,
+) {
+  const r = rng(mix(seed, 61));
+  if (call.service === 'catalog')
+    return { agentName: '', feature: 'catalog-enrichment', userId: '', customer: '' };
+  const agentName =
+    call.operation === 'chat' ? (r() < 0.72 ? 'support-agent' : 'refund-agent') : '';
+  const who = {
+    userId: `u_${int(r, 1000, 1070)}`,
+    customer: weighted(r, [
+      ['contoso', 40],
+      ['fabrikam', 24],
+      ['northwind', 18],
+      ['tailspin', 11],
+      ['wingtip', 7],
+    ] as const),
+    feature:
+      agentName === 'refund-agent'
+        ? 'returns'
+        : pick(r, ['order-status', 'order-status', 'product-advice', 'knowledge-search']),
+    conversationId: '',
+  };
+  // A shopper's questions within a few hours are one conversation.
+  who.conversationId = `conv-${hex(mix(hashString(who.userId), Math.floor(ts / (4 * HOUR)), 67), 10)}`;
+  // Streaming chat calls report their time to first token.
+  const ttftMs =
+    call.operation === 'chat' && call.inputTokens
+      ? Math.min(
+          call.durationMs,
+          Math.round((call.provider === 'anthropic' ? 520 : 260) * (0.6 + r())),
+        )
+      : 0;
+  const cacheWriteTokens =
+    call.provider === 'anthropic' && r() < 0.22 ? int(r, 400, Math.max(500, call.inputTokens)) : 0;
+  return { agentName, ...who, ttftMs, cacheWriteTokens };
 }
 
 function supportCall(r: () => number, ts: number, seed: number, kind: CallKind): LlmSpan {
