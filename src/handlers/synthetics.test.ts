@@ -386,6 +386,8 @@ describe('synthetics maintenance', () => {
   it('starts and ends a window now', async () => {
     const windows = await call<MaintenanceWindow[]>('GET', '/synthetics/maintenance');
     const weekly = windows.find((w) => w.name === 'Weekly database patching')!;
+    // On Sunday nights the seeded window is already running.
+    if (weekly.state === 'active') await call('POST', `/synthetics/maintenance/${weekly.id}/end`);
     const started = await call<MaintenanceWindow>(
       'POST',
       `/synthetics/maintenance/${weekly.id}/start`,
