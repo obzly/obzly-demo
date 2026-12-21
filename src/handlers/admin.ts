@@ -37,7 +37,7 @@ import {
   isoOf,
   resolveWhen,
 } from '../seed/people';
-import { endSessions, isFreshSignIn, startSession } from '../seed/session';
+import { endSession, endSessions, hasSession, isFreshSignIn, startSession } from '../seed/session';
 import { DEMO_SITE_ID } from '../seed/site';
 import { type UserRecord, users } from '../seed/users';
 import { collection, newId } from '../store';
@@ -886,6 +886,11 @@ function registerUsers(r: Router) {
     recordAudit(`User password set by admin: ${user.email}`);
     return { message: 'Password set (demo: nothing was stored)' };
   });
+  r.post('/users/:userId/clear-lockouts', (req) => {
+    const user = requireUser(req.params.userId);
+    recordAudit(`Sign-in lockouts cleared for ${user.email}`);
+    return { message: 'Lockouts cleared' };
+  });
   r.post('/users/:userId/reset-mfa', (req) => {
     const user = requireUser(req.params.userId);
     if (!user.mfaEnabled) throw new DemoError(400, 'MFA is not enabled on this account');
@@ -901,6 +906,20 @@ function registerUsers(r: Router) {
 function registerIdentity(r: Router) {
   // --- sign-in flows that need a real provider or server ----------------------
   r.post('/users/signup', () => notInDemo('Signing up'));
+  // The app keeps the access token in memory and asks for it again on each page load.
+  r.post('/users/session/refresh', () => {
+    if (!hasSession()) throw new DemoError(401, 'no session');
+    return { token: DEMO_TOKEN, userId: DEMO_USER_ID };
+  });
+  r.post('/users/session/end', () => {
+    endSession();
+    return { message: 'Signed out' };
+  });
+  r.post('/users/logout-all', () => {
+    recordAudit('Signed out everywhere');
+    endSessions();
+    return { message: 'Signed out everywhere' };
+  });
   r.post('/users/admin/set-password', () => ({
     message: 'Password set (demo: nothing was stored)',
   }));

@@ -17,7 +17,13 @@ import type {
 import { DemoError } from '../router';
 import { MCP_AUDIT_SINCE } from '../seed/mcpActivity';
 import { PERSON } from '../seed/people';
-import { isFreshSignIn, isSignedOut, resetSession, startSession } from '../seed/session';
+import {
+  hasSession,
+  isFreshSignIn,
+  isSignedOut,
+  resetSession,
+  startSession,
+} from '../seed/session';
 import { DEMO_SITE_ID } from '../seed/site';
 import { resetDemo } from '../store';
 import { DEMO_USER_ID, PROJECT_ID, STAGING_PROJECT_ID } from '../world';
@@ -621,6 +627,22 @@ describe('demo v1.2.5: MCP token scope and activity, API key scopes, sessions', 
     });
     startSession(Date.now() - 11 * 60_000);
     expect(isFreshSignIn()).toBe(false);
+  });
+
+  it('keeps a visitor signed in across reloads until they sign out (v1.3.5)', async () => {
+    await expect(call(router, 'POST', '/users/session/refresh')).rejects.toMatchObject({
+      status: 401,
+    });
+    await call(router, 'POST', '/users/mfa/login-verify', { code: '301744' });
+    await expect(call(router, 'POST', '/users/session/refresh')).resolves.toMatchObject({
+      token: expect.any(String),
+    });
+    await call(router, 'POST', '/users/session/end');
+    expect(hasSession()).toBe(false);
+    startSession();
+    await call(router, 'POST', '/users/logout-all');
+    expect(hasSession()).toBe(false);
+    expect(isSignedOut()).toBe(true);
   });
 });
 

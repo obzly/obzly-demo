@@ -36,6 +36,15 @@ function write(next: Session) {
 /** A sign-in finished (the code step, or MFA set up while signing in). */
 export const startSession = (now = Date.now()) => write({ signedInAt: now });
 
+/** Whether a reload finds the visitor still signed in (v1.3.5's refresh cookie). */
+export const hasSession = () => {
+  const { signedInAt, signedOut } = read();
+  return signedInAt !== undefined && !signedOut;
+};
+
+/** Signing out of this browser. */
+export const endSession = () => write({ signedOut: read().signedOut });
+
 /** Ends every session of the demo user (an MFA reset or a deactivation). */
 export const endSessions = () => write({ ...read(), signedOut: true });
 
