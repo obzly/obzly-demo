@@ -15,6 +15,8 @@ const realFetch = window.fetch.bind(window);
 // Matches /api/v1/<path> and a control plane's /sites/<id>/api/v1/<path>.
 const API_PATH = /^(?:\/sites\/([^/]+))?\/api\/v1(\/.*)?$/;
 
+const SIGN_OUT_PATHS = ['/users/logout', '/users/session/end'];
+
 async function readBody(init: RequestInit | undefined, request: Request | undefined) {
   const raw = init?.body ?? (request ? await request.clone().text() : undefined);
   if (raw === undefined || raw === null || raw === '') return undefined;
@@ -44,7 +46,7 @@ async function demoFetch(input: RequestInfo | URL, init?: RequestInit): Promise<
   const path = match[2] ?? '/';
   // Every session was ended (resetting your own MFA): the old token is refused,
   // and the app goes back to sign-in. Sign-in calls carry no token.
-  if (isSignedOut() && path !== '/users/logout' && hasToken(init, request)) {
+  if (isSignedOut() && !SIGN_OUT_PATHS.includes(path) && hasToken(init, request)) {
     return json({ error: 'invalid or expired token' }, 401);
   }
   const route = router.match(method, path);

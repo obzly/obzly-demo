@@ -1,6 +1,7 @@
 // Fills in the app's sign-in and MFA forms the way a password manager would,
 // and adds a short note above each, so a visitor only has to click through.
 // Plain DOM, outside React: it watches for the forms and types into them.
+import { hasSession } from './seed/session';
 import { DEMO_USER } from './world';
 
 const SIGN_IN_NOTE = 'Demo account filled in for you. Any password works.';
@@ -53,18 +54,20 @@ function fill(input: HTMLInputElement | null, value: string, note?: string) {
   if (!input.value) typeInto(input, value);
 }
 
-/** Signed out: the app shows its sign-in page (its token key in localStorage). */
-function signedOut(): boolean {
-  try {
-    return !localStorage.getItem('obzly_user_token');
-  } catch {
-    return true;
+const codeInput = (root: ParentNode) =>
+  root.querySelector<HTMLInputElement>('input[inputmode="numeric"][maxlength="6"]');
+
+/** The code asked before a sensitive action, such as creating an API key (v1.3.5). */
+function fillStepUp() {
+  for (const dialog of document.querySelectorAll('[role="dialog"]')) {
+    if (dialog.textContent?.includes('authenticator code to confirm'))
+      fill(codeInput(dialog), randomCode(), CODE_NOTE);
   }
 }
 
 function scan() {
-  // Only the sign-in page; the profile's MFA settings use the same code field.
-  if (!signedOut()) return;
+  // Signed in: only that prompt, since the profile's MFA settings use the same code field.
+  if (hasSession()) return fillStepUp();
   const email = document.querySelector<HTMLInputElement>('input[autocomplete="username"]');
   if (email) {
     // The sign-in form: email, then its password field.
@@ -73,11 +76,7 @@ function scan() {
     fill(password ?? null, randomPassword());
   }
   // The MFA step's "6-digit code" field.
-  fill(
-    document.querySelector<HTMLInputElement>('input[inputmode="numeric"][maxlength="6"]'),
-    randomCode(),
-    CODE_NOTE,
-  );
+  fill(codeInput(document), randomCode(), CODE_NOTE);
 }
 
 export function prefillSignIn() {
