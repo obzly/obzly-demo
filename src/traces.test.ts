@@ -49,7 +49,10 @@ function lastIncident() {
 describe('traces', () => {
   it('links every traced log to a span with its span id', async () => {
     const slot = slotOf(Date.now() - 30 * MINUTE);
-    const logs = [slot, slot + 1, slot + 2].flatMap((s) => slotLogs(s)).filter((l) => l.traceId);
+    // Two minutes of logs: at night a few slots can hold only two or three traced ones.
+    const logs = Array.from({ length: 12 }, (_, i) => slot + i)
+      .flatMap((s) => slotLogs(s))
+      .filter((l) => l.traceId);
     expect(logs.length).toBeGreaterThan(3);
     for (const log of logs) {
       const trace = await call<GetTraceResponse>(
