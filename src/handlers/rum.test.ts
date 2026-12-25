@@ -75,25 +75,23 @@ describe('reports', () => {
     expect(staging.apps).toEqual([]);
   });
 
-  it('adds up in every range', async () => {
+  it.each([
+    ['1h', 60],
+    ['24h', 24],
+    ['7d', 168],
+    ['30d', 30],
+  ] as const)('adds up over %s', async (range, points) => {
     const app = await shop();
-    for (const [range, points] of [
-      ['1h', 60],
-      ['24h', 24],
-      ['7d', 168],
-      ['30d', 30],
-    ] as const) {
-      const o = await call<RumOverview>('GET', `${RUM}/overview?${query(app, range)}`);
-      expect(o.series).toHaveLength(points);
-      expect(o.series.reduce((sum, p) => sum + p.views, 0)).toBe(o.totals.views);
-      expect(o.devices!.reduce((sum, d) => sum + d.views, 0)).toBe(o.totals.views);
-      const { good, needsImprovement, poor, count } = o.vitals.lcp;
-      expect(good + needsImprovement + poor).toBe(count);
-      expect(o.vitals.lcp.p75).toBeGreaterThan(1_500);
-      expect(o.vitals.lcp.p75).toBeLessThan(4_500);
-      // The web app is 24 days old: a month has nothing to compare with.
-      expect(o.previous === null).toBe(range === '30d');
-    }
+    const o = await call<RumOverview>('GET', `${RUM}/overview?${query(app, range)}`);
+    expect(o.series).toHaveLength(points);
+    expect(o.series.reduce((sum, p) => sum + p.views, 0)).toBe(o.totals.views);
+    expect(o.devices!.reduce((sum, d) => sum + d.views, 0)).toBe(o.totals.views);
+    const { good, needsImprovement, poor, count } = o.vitals.lcp;
+    expect(good + needsImprovement + poor).toBe(count);
+    expect(o.vitals.lcp.p75).toBeGreaterThan(1_500);
+    expect(o.vitals.lcp.p75).toBeLessThan(4_500);
+    // The web app is 24 days old: a month has nothing to compare with.
+    expect(o.previous === null).toBe(range === '30d');
   });
 
   it('narrows to a filter, and leaves out the lists for long ranges', async () => {

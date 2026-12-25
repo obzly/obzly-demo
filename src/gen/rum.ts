@@ -68,6 +68,8 @@ interface GenEvent {
   type: 'view' | 'vitals' | 'error' | 'request' | 'leave';
   page: string;
   vitals?: Measured;
+  /** The vitals as counted, worked out once. */
+  readings?: Reading[];
   error?: ErrorModel;
   request?: RequestModel;
   status?: number;
@@ -285,9 +287,11 @@ function scan(
     for (let i = 0; i < count; i++) {
       const session = sessionAt(source.app, m, i);
       if (!filters.every((filter) => matchesVisitor(session, filter))) continue;
-      const events = session.events.filter(
-        (e) => e.at >= first && e.at < last && pages.every((page) => e.page === page),
-      );
+      const all = session.events;
+      const whole = !pages.length && all[0].at >= first && all[all.length - 1].at < last;
+      const events = whole
+        ? all
+        : all.filter((e) => e.at >= first && e.at < last && pages.every((page) => e.page === page));
       if (events.length) visit(session, events);
     }
   }
@@ -297,22 +301,24 @@ function scan(
 
 /** Values in steps of 1%, enough for percentiles. */
 class Histogram {
-  private counts = new Map<number, number>();
+  private counts: number[] = [];
   count = 0;
 
   constructor(private scale = 1) {}
 
-  add(value: number) {
-    const step = Math.round(Math.log(value * this.scale + 1) * 100);
-    this.counts.set(step, (this.counts.get(step) ?? 0) + 1);
+  static step = (value: number, scale = 1) => Math.round(Math.log(value * scale + 1) * 100);
+
+  add(step: number) {
+    while (this.counts.length <= step) this.counts.push(0);
+    this.counts[step]++;
     this.count++;
   }
 
   p75(): number | null {
     if (!this.count) return null;
     let left = Math.ceil(this.count * 0.75);
-    for (const step of [...this.counts.keys()].sort((a, b) => a - b)) {
-      left -= this.counts.get(step)!;
+    for (let step = 0; step < this.counts.length; step++) {
+      left -= this.counts[step];
       if (left <= 0) return Math.round(Math.exp(step / 100) - 1) / this.scale;
     }
     return null;
@@ -328,22 +334,40 @@ const LIMITS: Record<VitalKey, [number, number]> = {
   ttfb: [800, 1800],
 };
 
+const scaleOf = (key: VitalKey) => (key === 'cls' ? 1000 : 1);
+
+/** A measured value, ready to count: every group of events counts the same ones. */
+interface Reading {
+  key: VitalKey;
+  step: number;
+  grade: 'good' | 'needsImprovement' | 'poor';
+}
+
+function readingsOf(vitals: Measured): Reading[] {
+  const out: Reading[] = [];
+  for (const key of VITAL_KEYS) {
+    const value = vitals[key];
+    if (value === null) continue;
+    const [good, poor] = LIMITS[key];
+    const grade = value <= good ? 'good' : value <= poor ? 'needsImprovement' : 'poor';
+    out.push({ key, step: Histogram.step(value, scaleOf(key)), grade });
+  }
+  return out;
+}
+
 class Vital {
   values: Histogram;
   good = 0;
   needsImprovement = 0;
   poor = 0;
 
-  constructor(private key: VitalKey) {
-    this.values = new Histogram(key === 'cls' ? 1000 : 1);
+  constructor(key: VitalKey) {
+    this.values = new Histogram(scaleOf(key));
   }
 
-  add(value: number) {
-    const [good, poor] = LIMITS[this.key];
-    this.values.add(value);
-    if (value <= good) this.good++;
-    else if (value <= poor) this.needsImprovement++;
-    else this.poor++;
+  add({ step, grade }: Reading) {
+    this.values.add(step);
+    this[grade]++;
   }
 
   dist = (): RumDist => ({
@@ -387,10 +411,8 @@ class Cell {
         this.errorSessions++;
       }
     } else if (event.vitals) {
-      for (const key of VITAL_KEYS) {
-        const value = event.vitals[key];
-        if (value !== null) this.vitals[key].add(value);
-      }
+      event.readings ??= readingsOf(event.vitals);
+      for (const reading of event.readings) this.vitals[reading.key].add(reading);
     }
   }
 
@@ -509,7 +531,7 @@ function noteRequest(requests: Tally['requests'], event: GenEvent) {
   const failed = isFailed(event.status!);
   group.calls++;
   if (failed) group.failed++;
-  group.durations.add(event.durationMs!);
+  group.durations.add(Histogram.step(event.durationMs!));
   const last = failed ? 'lastFailed' : 'lastDone';
   if (event.at > (group[last]?.at ?? 0)) group[last] = event;
 }
