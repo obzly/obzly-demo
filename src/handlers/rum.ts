@@ -111,6 +111,9 @@ export const visitedApps = (projectId: string, now = Date.now()) =>
 const KEEP_MS = 30_000;
 const answers = new Map<string, { at: number; value: unknown }>();
 
+/** For tests: each one starts without another's reports. */
+export const forgetReports = () => answers.clear();
+
 function cached<T>(key: unknown[], now: number, compute: () => T): T {
   const id = JSON.stringify(key);
   const hit = answers.get(id);

@@ -1,6 +1,6 @@
 // Real users (v1.3.7): the reports agree with each other and with the rest of
 // the demo's world, and web apps follow the server's rules.
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { buildRouter } from '.';
 import type { IngestionStatus } from '../../entity/projects';
@@ -19,6 +19,7 @@ import type { GetTraceResponse } from '../../entity/traces';
 import { DEMO_SITE_ID } from '../seed/site';
 import { resetDemo } from '../store';
 import { INCIDENT_LENGTH, PROJECT_ID, STAGING_PROJECT_ID, incidentStart, traffic } from '../world';
+import { forgetReports } from './rum';
 
 const router = buildRouter();
 
@@ -42,7 +43,6 @@ const RUM = `/projects/${PROJECT_ID}/rum`;
 /** Right after the last day's busiest payments incident. */
 function afterIncident() {
   const ends = [1, 2, 3, 4].map((n) => incidentStart(Date.now() - 6 * n * HOUR) + INCIDENT_LENGTH);
-  vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(ends.sort((a, b) => traffic(b) - traffic(a))[0]);
 }
 
@@ -53,6 +53,13 @@ async function shop(): Promise<RumApp> {
 
 const query = (app: RumApp, range: string, extra: Record<string, string> = {}) =>
   new URLSearchParams({ app: app.id, range, ...extra }).toString();
+
+// Visitors keep arriving and reports are kept for 30 s. The clock stands still and
+// nothing is kept from another test, so the reports of one test cover the same visits.
+beforeEach(() => {
+  forgetReports();
+  vi.useFakeTimers({ toFake: ['Date'] });
+});
 
 afterEach(() => {
   vi.useRealTimers();
@@ -213,7 +220,6 @@ describe('web apps', () => {
 
   it('collects nothing while turned off', async () => {
     const app = await shop();
-    vi.useFakeTimers({ toFake: ['Date'] });
     await call('PUT', `${RUM}/apps/${app.id}`, { ...app, enabled: false });
     vi.setSystemTime(Date.now() + 2 * HOUR);
     const o = await call<RumOverview>('GET', `${RUM}/overview?${query(app, '1h')}`);

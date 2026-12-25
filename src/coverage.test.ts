@@ -43,7 +43,7 @@ function flatten(source: string): string {
       end++;
     } while (depth > 0 && end < source.length);
     const inner = source.slice(start + 2, end - 1).replace(/[{}`]/g, '');
-    out += `${source.slice(from, start)}\${${inner}}`;
+    out += source.slice(from, start) + '${' + inner + '}';
     from = end;
   }
 }
