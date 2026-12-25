@@ -154,6 +154,7 @@ function monitorYaml(m: FileMonitor): Obj {
     if (d.browser.waitFor) browser.wait_for = d.browser.waitFor;
     if (d.browser.selector) browser.selector = d.browser.selector;
     if (d.browser.screenshot !== undefined) browser.screenshot = d.browser.screenshot;
+    if (d.browser.screenshotEveryRun) browser.screenshot_every_run = true;
     out.browser = browser;
   }
   return out;
@@ -486,7 +487,11 @@ function parseMonitor(raw: Obj, defaults: Defaults): FileMonitor {
   if (raw.browser !== undefined) {
     if (!browser) throw new Problem('browser options apply to browser checks only');
     const options = asObj(raw.browser, 'browser');
-    known(options, new Set(['viewport', 'wait_for', 'selector', 'screenshot']), 'browser');
+    known(
+      options,
+      new Set(['viewport', 'wait_for', 'selector', 'screenshot', 'screenshot_every_run']),
+      'browser',
+    );
     const viewport = asString(options.viewport).toLowerCase() || 'desktop';
     if (viewport !== 'desktop' && viewport !== 'mobile') {
       throw new Problem(`browser.viewport must be desktop or mobile (got "${viewport}")`);
@@ -504,6 +509,7 @@ function parseMonitor(raw: Obj, defaults: Defaults): FileMonitor {
     if (options.screenshot !== undefined) {
       definition.browser.screenshot = options.screenshot === true;
     }
+    if (options.screenshot_every_run === true) definition.browser.screenshotEveryRun = true;
   }
   if (raw.cookies !== undefined) definition.cookies = raw.cookies === true;
   if (raw.steps !== undefined) {

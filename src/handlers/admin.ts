@@ -393,6 +393,11 @@ const TOOLSETS = [
     description: 'Web analytics reports from access logs.',
   },
   {
+    name: 'rum',
+    title: 'Real users',
+    description: 'Real user monitoring: page speed, errors, requests and visitor sessions.',
+  },
+  {
     name: 'write',
     title: 'Changes',
     description:

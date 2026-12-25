@@ -13,11 +13,13 @@ import type {
   RefusedSource,
 } from '../../entity/projects';
 import { countLogs } from '../gen/logs';
+import { rumVolume } from '../gen/rum';
 import { SUPPORT_ASSISTANT, TRACED_SERVICES } from '../gen/traces';
 import { hashString, hex } from '../lib/rng';
 import type { Router } from '../router';
 import { BATCH_HOST, CLUSTER, PROJECT_ID, WORKLOADS, dataStart, traffic } from '../world';
 import { requireProject } from './bootstrap';
+import { visitedApps } from './rum';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -148,6 +150,14 @@ function refusals(projectId: string, now: number): IngestionRefusal[] {
       retried: false,
     },
     {
+      // One address reloading the shop far too often: most likely a scraper.
+      signal: 'rum',
+      reason: 'RUM_ADDRESS_LIMIT',
+      count: vary('rum', 60, 90),
+      lastAt: at(now - 4 * HOUR - 26 * MINUTE),
+      retried: false,
+    },
+    {
       signal: 'logs',
       reason: 'MESSAGE_EMPTY',
       count: vary('logs', 9, 12),
@@ -231,6 +241,34 @@ export function ingestionStatus(projectId: string, now = Date.now()): IngestionS
           },
         },
         plans,
+      ),
+    );
+  }
+
+  // Visitors' browser events, one source per web app (v1.3.7).
+  for (const { name, source: visits } of visitedApps(projectId, now)) {
+    const { events, last } = rumVolume(visits, now - RATE_WINDOW, now);
+    const quiet = last === null && rumVolume(visits, now - DAY, now).last;
+    const lastSeen = last ?? quiet;
+    if (!lastSeen) continue;
+    sources.push(
+      source(
+        now,
+        {
+          id: sourceId(`service\n\n${name} (web app)\n`),
+          name: `${name} (web app)`,
+          identifiedBy: 'service',
+          dataSource: '',
+          location: { serviceName: `${name} (web app)` },
+        },
+        [
+          {
+            signal: 'rum',
+            perMinute: events / (RATE_WINDOW / MINUTE),
+            firstSeen: visits.since,
+            lastSeen,
+          },
+        ],
       ),
     );
   }

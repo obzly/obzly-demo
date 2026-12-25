@@ -346,7 +346,12 @@ const CHECKS: CheckSeed[] = [
       type: 'browser',
       timeoutSeconds: 30,
       request: { method: 'GET', url: 'https://www.harborline.example.com/' },
-      browser: { viewport: 'desktop', waitFor: 'selector', selector: '#product-list' },
+      browser: {
+        viewport: 'desktop',
+        waitFor: 'selector',
+        selector: '#product-list',
+        screenshotEveryRun: true,
+      },
       assertions: [
         { kind: 'status', op: 'equals', value: '200' },
         { kind: 'element', op: 'exists', path: '#add-to-cart' },

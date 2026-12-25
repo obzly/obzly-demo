@@ -90,14 +90,19 @@ describe('browser monitors', () => {
   });
 
   it('fails during the incident with a screenshot that can be fetched', async () => {
-    const runs = [...Array(20).keys()].map((i) => run(peak + i * 7_000));
-    const failed = runs.find((run) => run.status === 'down' && run.browser?.screenshotId)!;
-    expect(failed).toBeTruthy();
-    const svg = await call<string>(
-      'GET',
-      `/projects/${PROJECT_ID}/synthetics/screenshots/${failed.browser!.screenshotId}`,
+    const runs = [...Array(40).keys()].map((i) => run(peak + i * 7_000));
+    const failed = runs.filter((run) => run.status === 'down' && run.browser?.screenshotId);
+    const pictures = await Promise.all(
+      failed.map((run) =>
+        call<string>(
+          'GET',
+          `/projects/${PROJECT_ID}/synthetics/screenshots/${run.browser!.screenshotId}`,
+        ),
+      ),
     );
-    expect(svg).toContain('Harborline');
+    for (const svg of pictures) expect(svg).toContain('Demo screenshot');
+    // Some runs got the gateway's 503 instead of the shop's page.
+    expect(pictures.some((svg) => svg.includes('Harborline'))).toBe(true);
     const healthy = run(calm);
     expect(healthy.status).not.toBe('down');
     expect(healthy.browser?.lcpMs).toBeGreaterThan(0);

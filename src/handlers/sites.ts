@@ -13,6 +13,7 @@ import type {
 } from '../../entity/sites';
 import type { SystemUsage, UpgradeStatus, UsageHour } from '../../entity/system';
 import { SLOT_MS, slotMean } from '../gen/logs';
+import { RUM_EVENT_BYTES, rumVolume } from '../gen/rum';
 import { hashString, uuidFrom } from '../lib/rng';
 import { DemoError, type DemoRequest, type Router, notInDemo } from '../router';
 import { recordAudit } from '../seed/audit';
@@ -29,16 +30,17 @@ import { users } from '../seed/users';
 import { collection, newId } from '../store';
 import { PROJECT_ID, STAGING_PROJECT_ID, dataStart, traffic } from '../world';
 import { projects } from './bootstrap';
+import { visitedApps } from './rum';
 
 const MORE_SITES = 'Registering another Site (it needs a real Obzly Site to connect to)';
 
 export const DEMO_VERSION: string =
   (import.meta.env.VITE_APP_VERSION as string | undefined) || '1.0.0';
 
-/** Schema: the newest migration this build ships (v1.3.2's 20261214121000). */
-const SCHEMA_VERSION = 20261214121000;
+/** Schema: the newest migration this build ships (v1.3.7's 20261225110000). */
+const SCHEMA_VERSION = 20261225110000;
 const RECENT_MIGRATIONS = [
-  20261214121000, 20261214120000, 20261214100000, 20261209120000, 20261207120000,
+  20261225110000, 20261225100500, 20261225100000, 20261223130000, 20261223120000,
 ];
 
 const fromVersion = (version: number) => {
@@ -51,6 +53,7 @@ const SIGNALS = {
   logs: { rawBytesPerRow: 410, ratio: 9 },
   traces: { rawBytesPerRow: 620, ratio: 7 },
   metrics: { rawBytesPerRow: 64, ratio: 14 },
+  rum: { rawBytesPerRow: RUM_EVENT_BYTES, ratio: 11 },
 } as const;
 /** Spans per log line (requests fan out across services, but traces are sampled). */
 const SPANS_PER_LOG = 0.85;
@@ -68,6 +71,13 @@ function logRows(from: number, to: number): number {
 
 const metricRows = (ms: number, t: number) =>
   ((METRIC_SERIES * ms) / 30_000) * (0.97 + 0.03 * traffic(t));
+
+/** Visitor events of every web app. */
+const rumRows = (from: number, to: number) =>
+  projects
+    .all()
+    .flatMap((project) => visitedApps(project.id, to))
+    .reduce((sum, { source }) => sum + rumVolume(source, from, to).events, 0);
 
 function usage(now = Date.now()): SystemUsage {
   const hours: UsageHour[] = [];
@@ -88,6 +98,14 @@ function usage(now = Date.now()): SystemUsage {
         rawBytes: metrics * SIGNALS.metrics.rawBytesPerRow,
       },
     );
+    const visits = rumRows(start, end);
+    if (visits)
+      hours.push({
+        hour,
+        signal: 'rum',
+        rows: visits,
+        rawBytes: visits * SIGNALS.rum.rawBytesPerRow,
+      });
   }
   // Data kept: everything since the demo's data start (hourly steps are close enough).
   const start = dataStart(now);
@@ -97,11 +115,15 @@ function usage(now = Date.now()): SystemUsage {
     logs: logsKept * SIGNALS.logs.rawBytesPerRow,
     traces: logsKept * SPANS_PER_LOG * SIGNALS.traces.rawBytesPerRow,
     metrics: metricRows(now - start, now) * SIGNALS.metrics.rawBytesPerRow,
+    // Every day has about as many visits as the last one.
+    rum:
+      hours.reduce((sum, h) => sum + (h.signal === 'rum' ? h.rawBytes : 0), 0) *
+      ((now - start) / DAY),
   };
   const oldest = new Date(start).toISOString();
   return {
     hours,
-    storage: (['logs', 'traces', 'metrics'] as const).map((signal) => ({
+    storage: (['logs', 'traces', 'metrics', 'rum'] as const).map((signal) => ({
       signal,
       rawBytes: Math.round(kept[signal]),
       bytes: Math.round(kept[signal] / SIGNALS[signal].ratio),
@@ -215,6 +237,8 @@ interface SiteRecord {
    * Absent on a Site saved before, which keeps it off.
    */
   ingestRelay?: boolean;
+  /** v1.3.7: visitors' browsers may send RUM data through the control plane; off when absent. */
+  rumRelay?: boolean;
   createdAt: When;
   updatedAt: When;
 }
@@ -229,6 +253,7 @@ const sites = collection<SiteRecord>('sites', () => [
     environment: DEMO_SITE_ENVIRONMENT,
     // The Site is private; developers' Claude Code sends through the control plane.
     ingestRelay: true,
+    rumRelay: true,
     createdAt: ago(118 * DAY),
     updatedAt: ago(5 * DAY + 3 * HOUR),
   },
@@ -237,6 +262,7 @@ const sites = collection<SiteRecord>('sites', () => [
 const toSiteAdmin = (site: SiteRecord): SiteAdmin => ({
   ...site,
   ingestRelay: site.ingestRelay ?? false,
+  rumRelay: site.rumRelay ?? false,
   createdAt: isoOf(site.createdAt),
   updatedAt: isoOf(site.updatedAt),
 });
@@ -248,6 +274,7 @@ const toSite = (site: SiteRecord): Site => ({
   displayName: site.displayName,
   environment: site.environment,
   ingestRelay: site.ingestRelay ?? false,
+  rumRelay: site.rumRelay ?? false,
   // The signed-in user is a central admin.
   siteRole: 'ADMIN',
 });
@@ -463,6 +490,7 @@ export function register(r: Router) {
       displayName?: string;
       environment?: SiteEnvironment;
       ingestRelay?: boolean;
+      rumRelay?: boolean;
     };
     const name = (body.name ?? '').trim();
     if (!name) throw new DemoError(400, 'name is required');
@@ -470,12 +498,9 @@ export function register(r: Router) {
     if (!/^https?:\/\//.test(apiUrl)) throw new DemoError(400, 'apiUrl must be an http(s) URL');
     if (body.environment !== undefined && !ENVIRONMENTS.includes(body.environment))
       throw new DemoError(400, 'environment must be production, staging, development or empty');
-    if (
-      body.ingestRelay !== undefined &&
-      body.ingestRelay !== null &&
-      typeof body.ingestRelay !== 'boolean'
-    )
-      throw new DemoError(400, 'ingestRelay must be true or false');
+    for (const key of ['ingestRelay', 'rumRelay'] as const)
+      if ((body[key] ?? undefined) !== undefined && typeof body[key] !== 'boolean')
+        throw new DemoError(400, `${key} must be true or false`);
     const enabled = body.enabled ?? site.enabled;
     if (!enabled && sites.all().filter((s) => s.enabled).length === 1)
       throw new DemoError(
@@ -490,6 +515,7 @@ export function register(r: Router) {
       environment: body.environment ?? site.environment,
       // Left out (the enable/disable toggle) keeps the stored value.
       ingestRelay: body.ingestRelay ?? site.ingestRelay ?? false,
+      rumRelay: body.rumRelay ?? site.rumRelay ?? false,
       updatedAt: Date.now(),
     }) as SiteRecord;
     recordAudit(`Site updated: ${site.id}`);

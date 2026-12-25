@@ -408,6 +408,7 @@ describe('demo v1.2.5: MCP token scope and activity, API key scopes, sessions', 
       'posture',
       'ai_usage',
       'web_analytics',
+      'rum',
       'write',
     ]);
     const byName = Object.fromEntries(list.accessTokens.map((t) => [t.name, t]));
