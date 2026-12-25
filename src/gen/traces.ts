@@ -1719,6 +1719,8 @@ export interface TraceFilter {
 /** Trace search, newest first; stops after a build budget, like a scan limit. */
 export function listTraces(projectId: string, filter: TraceFilter, now = Date.now()) {
   const results: TraceSummary[] = [];
+  // An LLM call is listed by its own time, a little after its trace starts.
+  const newestFirst = () => results.sort((a, b) => (a.startTime < b.startTime ? 1 : -1));
   const start = Math.max(filter.from, dataStart(now));
   const end = Math.min(filter.to, now);
   if (start > end) return results;
@@ -1737,11 +1739,11 @@ export function listTraces(projectId: string, filter: TraceFilter, now = Date.no
       if (filter.minDurationMs !== undefined && summary.durationMs < filter.minDurationMs) continue;
       if (filter.maxDurationMs !== undefined && summary.durationMs > filter.maxDurationMs) continue;
       results.push(summary);
-      if (results.length >= filter.limit) return results;
+      if (results.length >= filter.limit) return newestFirst();
     }
     if (built > 12_000 || scanned > 150_000) break;
   }
-  return results;
+  return newestFirst();
 }
 
 // ---------------------------------------------------------------------------

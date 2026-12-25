@@ -104,6 +104,14 @@ function seedHistory(): AuditRecord[] {
     [1 * DAY + 9 * HOUR, 'AI budget created: LLM apps daily', P.priya.id, prod],
     [1 * DAY + 4 * HOUR, 'Alert rule created: Support assistant LLM errors > 5%', P.priya.id, prod],
     [20 * HOUR, 'Project updated: Harborline Staging', P.alex.id, stg],
+    // v1.3.7: Real users.
+    [12 * HOUR, 'Site updated: harborline-eu', P.alex.id],
+    [
+      11 * HOUR + 40 * MINUTE,
+      'RUM web app "harborline-shop" changed: sessions kept (percent) 100 -> 30',
+      P.priya.id,
+      prod,
+    ],
     // v1.2.5: API key scopes and MCP token scope.
     [
       8 * DAY + 22 * HOUR,

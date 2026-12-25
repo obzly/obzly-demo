@@ -13,6 +13,7 @@ import { register as logs } from './logs';
 import { register as metrics } from './metrics';
 import { register as organizations } from './organizations';
 import { register as posture } from './posture';
+import { register as rum } from './rum';
 import { register as savedViews } from './savedViews';
 import { register as serviceMap } from './serviceMap';
 import { register as sites } from './sites';
@@ -28,6 +29,7 @@ export function buildRouter(): Router {
     logs,
     logInsights,
     webAnalytics,
+    rum,
     traces,
     metrics,
     serviceMap,

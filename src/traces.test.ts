@@ -186,7 +186,9 @@ describe('traces', () => {
       if (row.isError) expect(llm.attributes?.error_type).toBe(row.errorType);
       else expect(llm.attributes?.gen_ai_usage_input_tokens).toBe(row.inputTokens);
       expect(trace.spans[0].parentSpanId).toBeUndefined();
-      expect(trace.spans.some((s) => s.attributes?.db_system_name === 'postgresql')).toBe(true);
+      // A failed embeddings call has nothing to store.
+      if (!(row.isError && row.operation === 'embeddings'))
+        expect(trace.spans.some((s) => s.attributes?.db_system_name === 'postgresql')).toBe(true);
     }
     const services = await call<{ services: string[] }>(
       'GET',

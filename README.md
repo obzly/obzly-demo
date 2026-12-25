@@ -31,6 +31,8 @@ For a problem in Obzly itself, use [obzly/obzly](https://github.com/obzly/obzly/
 - Browser monitors have no browser behind them: their runs are generated, failure screenshots
   are drawn (`src/gen/screenshot.ts`), and a probe group added in the wizard "connects" by
   itself after a few seconds.
+- Real users' visitors are generated too (`src/gen/rum.ts`): the visitor script is shown but not
+  served, so a web app added in the demo keeps waiting for data.
 - SSO, sending email and cloud credential tests answer "not available in the demo".
 
 All names, hosts and addresses in the sample data are fictional (`*.example.com`, documentation IP

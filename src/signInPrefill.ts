@@ -61,7 +61,8 @@ const codeInput = (root: ParentNode) =>
 function fillStepUp() {
   for (const dialog of document.querySelectorAll('[role="dialog"]')) {
     if (dialog.textContent?.includes('authenticator code to confirm'))
-      fill(codeInput(dialog), randomCode(), CODE_NOTE);
+      // The shared prompt (v1.3.7) has no inputmode, so the length alone finds it.
+      fill(dialog.querySelector('input[maxlength="6"]'), randomCode(), CODE_NOTE);
   }
 }
 

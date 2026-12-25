@@ -116,11 +116,11 @@ describe('demo control plane and its Site', () => {
     const error = await call(router, 'GET', '/system/usage').catch((e: unknown) => e);
     expect((error as DemoError).status).toBe(404);
     const usage = await call<SystemUsage>(router, 'GET', `${site}/system/usage`);
-    expect(usage.hours).toHaveLength(24 * 3);
+    expect(usage.hours).toHaveLength(24 * 4);
     const logs = usage.hours.filter((h) => h.signal === 'logs');
     // ~2.4 logs/s at traffic 1: thousands of rows an hour.
     expect(logs.slice(0, -1).every((h) => h.rows > 2_000 && h.rows < 20_000)).toBe(true);
-    expect(usage.storage.map((s) => s.signal)).toEqual(['logs', 'traces', 'metrics']);
+    expect(usage.storage.map((s) => s.signal)).toEqual(['logs', 'traces', 'metrics', 'rum']);
   });
 
   it('lists the one Site with its status and refuses removing it', async () => {

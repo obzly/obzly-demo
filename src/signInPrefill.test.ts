@@ -10,3 +10,16 @@ describe('sign-in prefill values', () => {
     for (let i = 0; i < 20; i++) expect(randomCode()).toMatch(/^\d{6}$/);
   });
 });
+
+describe('the code prompt before a sensitive action', () => {
+  const sources = import.meta.glob<string>(
+    ['../shared/ui/useStepUp.tsx', '../shared/ui/MFAConfirmModal.tsx'],
+    { query: '?raw', import: 'default', eager: true },
+  );
+
+  // The demo finds the prompt by these two; without them the code stays empty.
+  it('keeps the wording and the field length the demo looks for', () => {
+    expect(sources['../shared/ui/useStepUp.tsx']).toContain('authenticator code to confirm');
+    expect(sources['../shared/ui/MFAConfirmModal.tsx']).toContain('maxLength={6}');
+  });
+});

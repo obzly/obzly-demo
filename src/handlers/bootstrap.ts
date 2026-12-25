@@ -79,6 +79,8 @@ const USERS_SETTINGS_DEFAULTS: UsersSettings = {
   defaultLightTheme: 'emerald-light',
   defaultDarkTheme: 'emerald-dark',
   isUserThemeChoiceAllowed: true,
+  // RUM_PUBLIC_HOSTS: the host websites load the visitor script from (v1.3.7).
+  rumPublicHost: 'rum.harborline.example.com',
 };
 
 const storedUsersSettings = value<UsersSettings>('usersSettings', () => USERS_SETTINGS_DEFAULTS);

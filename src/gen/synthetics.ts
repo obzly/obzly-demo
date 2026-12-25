@@ -694,7 +694,10 @@ function runPage(
     result.status = settled.status;
     result.error ??= settled.error;
   }
-  if (result.status === 'down' && d.browser?.screenshot !== false) {
+  if (
+    d.browser?.screenshot !== false &&
+    (result.status === 'down' || d.browser?.screenshotEveryRun)
+  ) {
     page.screenshotId = screenshotId({
       viewport: page.viewport!,
       kind: doc.error ? 'blank' : gateway ? 'gateway' : broken ? 'app' : 'loaded',

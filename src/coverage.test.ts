@@ -25,6 +25,29 @@ const BASES = [
   /^\$\{getApplicationServer\(\)\}\/api\/v1/,
 ];
 
+/**
+ * Drops braces and templates nested inside an interpolation
+ * (`${query(q, { limit })}`), so the patterns below can read it.
+ */
+function flatten(source: string): string {
+  let out = '';
+  let from = 0;
+  for (;;) {
+    const start = source.indexOf('${', from);
+    if (start < 0) return out + source.slice(from);
+    let end = start + 1;
+    let depth = 0;
+    do {
+      if (source[end] === '{') depth++;
+      if (source[end] === '}') depth--;
+      end++;
+    } while (depth > 0 && end < source.length);
+    const inner = source.slice(start + 2, end - 1).replace(/[{}`]/g, '');
+    out += source.slice(from, start) + '${' + inner + '}';
+    from = end;
+  }
+}
+
 /** Expands a local base helper (`const baseUrl = (...) => \`${getApiBase()}/x\``). */
 function expandHelpers(literal: string, source: string, depth = 0): string | undefined {
   for (const base of BASES) if (base.test(literal)) return literal.replace(base, '');
@@ -90,7 +113,8 @@ function pathHelperCalls(file: string, source: string, out: Call[]): Set<string>
 
 function calls(): Call[] {
   const out: Call[] = [];
-  for (const [file, source] of Object.entries(SOURCES)) {
+  for (const [file, raw] of Object.entries(SOURCES)) {
+    const source = flatten(raw);
     const helperLiterals = pathHelperCalls(file, source, out);
     const literal = /`([^`]*)`/g;
     let match: RegExpExecArray | null;
@@ -113,7 +137,16 @@ function calls(): Call[] {
       const tail = source.slice(match.index, match.index + match[0].length + 250);
       const explicit = /method:\s*'(\w+)'/.exec(tail)?.[1];
       const helper = [...lead.matchAll(/fetch(Get|Post|Put|Delete|Patch)|streamNdjson/g)].pop();
-      const method = (explicit ?? (helper ? (helper[1] ?? 'POST') : 'GET')).toUpperCase();
+      // `get(url, signal)`: a local function that fetches the URL it is given.
+      const local = /\b(\w+)(?:<[^>]*>)?\(\s*$/.exec(lead)?.[1];
+      const wrapped =
+        local &&
+        new RegExp(`const ${local} = [^;]*?fetch(Get|Post|Put|Delete|Patch)`).exec(source)?.[1];
+      const method = (
+        explicit ??
+        wrapped ??
+        (helper ? (helper[1] ?? 'POST') : 'GET')
+      ).toUpperCase();
       const path = toPath(expanded);
       if (path) out.push({ file: file.replace(/^\.\.\//, ''), method, path });
     }
