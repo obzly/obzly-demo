@@ -1,7 +1,10 @@
 // Incident sessions (Incidents screen), grouped the way the backend's
 // correlation worker does it: ERROR logs and ERROR spans are bucketed per
-// service into fixed 5-minute windows, and buckets of services that call
-// each other merge when they share a trace id (trigger "trace_id_link").
+// service into fixed 5-minute windows, buckets of services that call each
+// other merge when they share a trace id (trigger "trace_id_link"), and a
+// group extends the incident of its services while less than 15 minutes pass,
+// so an outage is one incident. A synthetic monitor's failed runs are an
+// incident of the monitor.
 //
 // Incident windows are computed exactly from the generated logs and traces,
 // so a session's signals are the real rows (the payments pool errors, the
@@ -12,6 +15,7 @@ import type { Session, SignalDetail } from '../../entity/correlation';
 import { hashString, hex, mix } from '../lib/rng';
 import { CALLS, dataStart, incidentsBetween, traceIdAt } from '../world';
 import { slotLogs, slotOf } from './logs';
+import { checksForProject, locationsOf, runIndices, runLog, runOf } from './synthetics';
 import {
   type GenTrace,
   LEAF_ERROR_RATE,
@@ -30,6 +34,15 @@ const SETTLE_MS = 60_000;
 /** The worker reads at most this many rows per service and stream. */
 const PER_STREAM_LIMIT = 500;
 const MAX_LOOKBACK = 30 * 24 * 3_600_000;
+/** An incident goes on while its failures are less than this apart. */
+const QUIET_MS = 15 * 60_000;
+/** This many empty buckets are longer than the quiet period: nothing joins across. */
+const GAP_BUCKETS = 3;
+/** A detail holds the first and the latest signals of a long incident. */
+const FIRST_SIGNALS = 100;
+const LATEST_SIGNALS = 200;
+/** Monitors fail only around an outage: runs are looked at this far around one. */
+const OUTAGE_PAD_MS = 5 * 60_000;
 
 interface Signal {
   type: 'log' | 'span';
@@ -42,6 +55,22 @@ interface Signal {
 export interface SessionWithSignals {
   session: Session;
   signals: SignalDetail[];
+  signalCount: number;
+}
+
+/** The services of one 5-minute bucket that belong together, with their signals. */
+interface Group {
+  bucket: number;
+  index: string;
+  services: string[];
+  signals: Signal[];
+}
+
+interface Incident extends Group {
+  start: number;
+  end: number;
+  /** When the first group ended: the worker's next pass created the incident. */
+  created: number;
 }
 
 const connected = new Set<string>();
@@ -88,51 +117,76 @@ function spanSignals(trace: GenTrace, service?: string): Signal[] {
   return out;
 }
 
-function toSession(
-  projectId: string,
-  bucket: number,
-  index: string,
-  services: string[],
-  signals: Signal[],
-  now: number,
-): SessionWithSignals {
-  services.sort();
-  let start = Infinity;
-  let end = -Infinity;
+/** Folds groups, oldest bucket first, into incidents. */
+function foldGroups(groups: Group[]): Incident[] {
+  const out: Incident[] = [];
+  for (const group of groups) {
+    let start = Infinity;
+    let end = -Infinity;
+    for (const signal of group.signals) {
+      start = Math.min(start, signal.at);
+      end = Math.max(end, signal.at);
+    }
+    const open = out
+      .filter(
+        (i) => start <= i.end + QUIET_MS && group.services.every((s) => i.services.includes(s)),
+      )
+      .sort((a, b) => a.services.length - b.services.length || b.end - a.end)[0];
+    if (!open) {
+      out.push({ ...group, signals: [...group.signals], start, end, created: end });
+      continue;
+    }
+    for (const signal of group.signals) open.signals.push(signal);
+    open.end = Math.max(open.end, end);
+  }
+  return out;
+}
+
+/** Created by the next worker pass after the first signals. */
+const createdAt = (at: number, salt: number, now: number) =>
+  new Date(Math.min(now, Math.ceil((at + 1000) / 60_000) * 60_000 + 2000 + salt)).toISOString();
+
+/** The signals a detail holds, oldest first. */
+function capped(signals: Signal[]): SignalDetail[] {
+  const sorted = signals
+    .map((signal) => signal.detail)
+    .sort((a, b) => (a.occurredAt < b.occurredAt ? -1 : 1));
+  if (sorted.length <= FIRST_SIGNALS + LATEST_SIGNALS) return sorted;
+  return [...sorted.slice(0, FIRST_SIGNALS), ...sorted.slice(-LATEST_SIGNALS)];
+}
+
+function toSession(projectId: string, incident: Incident, now: number): SessionWithSignals {
+  const { bucket, index, services, signals, start, end } = incident;
   let logs = 0;
   let spans = 0;
   for (const signal of signals) {
-    start = Math.min(start, signal.at);
-    end = Math.max(end, signal.at);
     if (signal.type === 'log') logs++;
     else spans++;
   }
   const trigger =
     services.length > 1 ? 'trace_id_link' : logs > 0 ? 'error_log' : 'span_error_status';
-  // Created by the next worker pass after the last signal.
-  const created = Math.min(
-    now,
-    Math.ceil((end + 1000) / 60_000) * 60_000 + 2000 + (mix(bucket, hashString(index)) % 5000),
-  );
   return {
     session: {
       id: sessionId(projectId, bucket, index),
       projectId,
       serviceName: services[0],
+      services,
+      errorLogs: logs,
+      errorSpans: spans,
+      quietSeconds: QUIET_MS / 1000,
       windowStart: isoMicro(start),
       windowEnd: isoMicro(end),
       triggerType: trigger,
       triggerSummary: `${logs} error log(s), ${spans} error span(s) across service(s): [${services.join(' ')}] (dimensional+temporal correlation only, not semantic/ML)`,
-      createdAt: new Date(created).toISOString(),
+      createdAt: createdAt(incident.created, mix(bucket, hashString(index)) % 5000, now),
     },
-    signals: signals
-      .map((signal) => signal.detail)
-      .sort((a, b) => (a.occurredAt < b.occurredAt ? -1 : 1)),
+    signals: capped(signals),
+    signalCount: signals.length,
   };
 }
 
-/** One bucket's sessions, computed from every ERROR log and span in it. */
-function exactSessions(projectId: string, bucket: number, now: number): SessionWithSignals[] {
+/** One bucket's groups, computed from every ERROR log and span in it. */
+function exactGroups(projectId: string, bucket: number, now: number): Group[] {
   const start = bucket * BUCKET_MS;
   const end = Math.min(start + BUCKET_MS, now - SETTLE_MS);
   if (end <= start || start < dataStart(now)) return [];
@@ -210,20 +264,16 @@ function exactSessions(projectId: string, bucket: number, now: number): SessionW
   return [...groups.values()]
     .map((services) => services.sort())
     .sort((a, b) => (a[0] < b[0] ? -1 : 1))
-    .map((services, i) =>
-      toSession(
-        projectId,
-        bucket,
-        i.toString(16).padStart(4, '0'),
-        services,
-        services.flatMap((s) => byService.get(s) ?? []),
-        now,
-      ),
-    );
+    .map((services, i) => ({
+      bucket,
+      index: i.toString(16).padStart(4, '0'),
+      services,
+      signals: services.flatMap((s) => byService.get(s) ?? []),
+    }));
 }
 
 /** Between incidents: now and then a cache timeout in one service. */
-function backgroundSessions(projectId: string, bucket: number, now: number): SessionWithSignals[] {
+function backgroundGroups(projectId: string, bucket: number, now: number): Group[] {
   if (mix(bucket, hashString(projectId), 0xb6) % 30 !== 0) return [];
   const start = bucket * BUCKET_MS;
   if (start < dataStart(now) || start + BUCKET_MS > now - SETTLE_MS) return [];
@@ -242,26 +292,114 @@ function backgroundSessions(projectId: string, bucket: number, now: number): Ses
     found++;
   }
   if (!service || !signals.length) return [];
-  return [toSession(projectId, bucket, 'b000', [service], signals, now)];
+  return [{ bucket, index: 'b000', services: [service], signals }];
 }
 
-const cache = new Map<string, SessionWithSignals[]>();
+const cache = new Map<string, Group[]>();
 
-function bucketSessions(projectId: string, bucket: number, now: number): SessionWithSignals[] {
+function bucketGroups(projectId: string, bucket: number, now: number): Group[] {
   const key = `${projectId}:${bucket}`;
   const hit = cache.get(key);
   if (hit) return hit;
-  const sessions = isIncidentBucket(bucket)
-    ? exactSessions(projectId, bucket, now)
-    : backgroundSessions(projectId, bucket, now);
+  const groups = isIncidentBucket(bucket)
+    ? exactGroups(projectId, bucket, now)
+    : backgroundGroups(projectId, bucket, now);
   if ((bucket + 1) * BUCKET_MS <= now - SETTLE_MS) {
-    if (cache.size > 600) cache.clear();
-    cache.set(key, sessions);
+    if (cache.size > 2000) cache.clear();
+    cache.set(key, groups);
   }
-  return sessions;
+  return groups;
 }
 
-/** Sessions overlapping [from, to], newest window first. */
+/** The incidents of the busy stretch around a bucket, and the bucket it starts in. */
+function stretchAt(projectId: string, bucket: number, now: number) {
+  const oldest = Math.floor(dataStart(now) / BUCKET_MS);
+  const newest = Math.floor(now / BUCKET_MS);
+  const edge = (step: 1 | -1) => {
+    let last = bucket;
+    for (let b = bucket + step, empty = 0; empty < GAP_BUCKETS; b += step) {
+      if (b < oldest || b > newest) break;
+      if (bucketGroups(projectId, b, now).length) {
+        last = b;
+        empty = 0;
+      } else empty++;
+    }
+    return last;
+  };
+  const first = edge(-1);
+  const last = edge(1);
+  const groups: Group[] = [];
+  for (let b = first; b <= last; b++) groups.push(...bucketGroups(projectId, b, now));
+  return { first, incidents: foldGroups(groups) };
+}
+
+/** The monitors' incidents around one outage: one per monitor that failed. */
+function monitorSessions(
+  projectId: string,
+  outage: { start: number; end: number },
+  now: number,
+): SessionWithSignals[] {
+  const from = outage.start - OUTAGE_PAD_MS;
+  const to = Math.min(outage.end + OUTAGE_PAD_MS, now - SETTLE_MS);
+  if (to <= from || from < dataStart(now)) return [];
+  return checksForProject(projectId).flatMap((check) => {
+    const signals: Signal[] = [];
+    for (const location of locationsOf(check)) {
+      const [first, last] = runIndices(check, location, from, to, now);
+      for (let k = first; k <= last; k++) {
+        if (runOf(check, location, k).status !== 'down') continue;
+        const log = runLog(check, location, k, projectId);
+        signals.push({
+          type: 'log',
+          service: check.name,
+          at: Date.parse(log.timestamp),
+          detail: {
+            signalType: 'log',
+            occurredAt: log.timestamp,
+            available: true,
+            log: { level: log.level, message: log.message, timestamp: log.timestamp },
+          },
+        });
+      }
+    }
+    if (!signals.length) return [];
+    let start = Infinity;
+    let end = -Infinity;
+    for (const signal of signals) {
+      start = Math.min(start, signal.at);
+      end = Math.max(end, signal.at);
+    }
+    const bucket = Math.floor(outage.start / BUCKET_MS);
+    const index = `c${hex(hashString(check.id), 3)}`;
+    // Twice the interval plus 5 minutes, between 15 minutes and 6 hours.
+    const quiet = Math.min(Math.max(QUIET_MS / 1000, 2 * check.intervalSeconds + 300), 6 * 3600);
+    return [
+      {
+        session: {
+          id: sessionId(projectId, bucket, index),
+          projectId,
+          serviceName: check.name,
+          monitorId: check.id,
+          errorLogs: signals.length,
+          errorSpans: 0,
+          quietSeconds: quiet,
+          windowStart: isoMicro(start),
+          windowEnd: isoMicro(end),
+          triggerType: 'monitor_down',
+          triggerSummary: `${signals.length} failed run(s) of monitor "${check.name}"`,
+          createdAt: createdAt(start, mix(bucket, hashString(check.id)) % 5000, now),
+        },
+        signals: capped(signals),
+        signalCount: signals.length,
+      },
+    ];
+  });
+}
+
+const overlaps = (session: Session, from: number, to: number) =>
+  Date.parse(session.windowEnd) >= from && Date.parse(session.windowStart) <= to;
+
+/** Sessions overlapping [from, to], latest activity first. */
 export function listSessions(
   projectId: string,
   from: number,
@@ -271,31 +409,49 @@ export function listSessions(
 ): Session[] {
   const end = Math.min(to, now);
   const start = Math.max(from, end - MAX_LOOKBACK, dataStart(now));
-  const out: Session[] = [];
-  if (start > end) return out;
-  for (
-    let bucket = Math.floor(end / BUCKET_MS);
-    bucket >= Math.floor(start / BUCKET_MS);
-    bucket--
-  ) {
-    for (const { session } of bucketSessions(projectId, bucket, now)) {
-      if (Date.parse(session.windowEnd) >= from && Date.parse(session.windowStart) <= to)
-        out.push(session);
+  if (start > end) return [];
+  const services: Session[] = [];
+  // An incident can be quiet all through a short range: look a little past it.
+  let bucket = Math.min(Math.floor(end / BUCKET_MS) + GAP_BUCKETS, Math.floor(now / BUCKET_MS));
+  while (bucket >= Math.floor(start / BUCKET_MS) && services.length < limit) {
+    if (!bucketGroups(projectId, bucket, now).length) {
+      bucket--;
+      continue;
     }
-    if (out.length >= limit) break;
+    const stretch = stretchAt(projectId, bucket, now);
+    for (const incident of stretch.incidents) {
+      const { session } = toSession(projectId, incident, now);
+      if (overlaps(session, from, to)) services.push(session);
+    }
+    bucket = stretch.first - 1;
   }
-  return out
-    .sort((a, b) => (a.windowStart < b.windowStart ? 1 : a.windowStart > b.windowStart ? -1 : 0))
+  const monitors: Session[] = [];
+  for (const outage of incidentsBetween(start - OUTAGE_PAD_MS, end + OUTAGE_PAD_MS).reverse()) {
+    for (const { session } of monitorSessions(projectId, outage, now))
+      if (overlaps(session, from, to)) monitors.push(session);
+    if (monitors.length >= limit) break;
+  }
+  return [...services, ...monitors]
+    .sort((a, b) => (a.windowEnd < b.windowEnd ? 1 : a.windowEnd > b.windowEnd ? -1 : 0))
     .slice(0, limit);
 }
 
 export function getSession(
   projectId: string,
-  sessionId: string,
+  id: string,
   now = Date.now(),
 ): SessionWithSignals | undefined {
-  const match = /^([0-9a-f]{8})-[0-9a-fb]{4}-/.exec(sessionId);
+  const match = /^([0-9a-f]{8})-([0-9a-f]{4})-/.exec(id);
   if (!match) return undefined;
   const bucket = parseInt(match[1], 16);
-  return bucketSessions(projectId, bucket, now).find((s) => s.session.id === sessionId);
+  if (match[2].startsWith('c')) {
+    const at = bucket * BUCKET_MS;
+    return incidentsBetween(at, at + BUCKET_MS - 1)
+      .flatMap((outage) => monitorSessions(projectId, outage, now))
+      .find((s) => s.session.id === id);
+  }
+  if (!bucketGroups(projectId, bucket, now).length) return undefined;
+  return stretchAt(projectId, bucket, now)
+    .incidents.map((incident) => toSession(projectId, incident, now))
+    .find((s) => s.session.id === id);
 }

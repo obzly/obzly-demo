@@ -200,6 +200,21 @@ function sessionImpact(projectId: string, sessionId: string) {
   const found = getSession(projectId, sessionId);
   if (!found) throw new DemoError(404, 'Incident session not found');
   const { session } = found;
+  const window = {
+    sessionId: session.id,
+    windowStart: session.windowStart,
+    windowEnd: session.windowEnd,
+  };
+  // A monitor's incident is one row: its failed runs.
+  if (session.monitorId) {
+    const failed = session.errorLogs ?? 0;
+    return {
+      ...window,
+      services: [
+        { serviceName: session.serviceName, errorLogs: failed, errorSpans: 0, total: failed },
+      ],
+    };
+  }
   const start = Date.parse(session.windowStart);
   const end = Date.parse(session.windowEnd);
   const services = new Map<string, { errorLogs: number; errorSpans: number }>();
@@ -225,10 +240,9 @@ function sessionImpact(projectId: string, sessionId: string) {
     }
   }
   return {
-    sessionId: session.id,
-    windowStart: session.windowStart,
-    windowEnd: session.windowEnd,
+    ...window,
     services: [...services.entries()]
+      .filter(([name]) => session.services?.includes(name))
       .map(([serviceName, acc]) => ({ serviceName, ...acc, total: acc.errorLogs + acc.errorSpans }))
       .sort((a, b) => b.total - a.total || a.serviceName.localeCompare(b.serviceName)),
   };
