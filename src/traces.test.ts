@@ -1,6 +1,6 @@
 // The traces area through its handlers: trace search and regeneration from
 // an id, log <-> span id links, the service map and incident sessions.
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import type { Session, SessionDetail } from '../entity/correlation';
 import type { ServiceMapResponse } from '../entity/serviceMap';
@@ -12,7 +12,7 @@ import { BUCKET_MS } from './gen/tracesCorrelation';
 import { register as registerServiceMap } from './handlers/serviceMap';
 import { register as registerTraces } from './handlers/traces';
 import { type DemoRequest, Router } from './router';
-import { CALLS, HOUR, MINUTE, PROJECT_ID, incidentsBetween } from './world';
+import { CALLS, HOUR, MINUTE, PROJECT_ID, incidentStart, incidentsBetween } from './world';
 
 const router = new Router();
 registerTraces(router);
@@ -287,8 +287,18 @@ describe('service map', () => {
 });
 
 describe('correlation', () => {
+  // An ongoing incident grows between reads, so the clock stands still, in the
+  // middle of the latest outage to cover that case on every run.
+  beforeAll(() => {
+    const during = incidentStart(Date.now() - 15 * MINUTE) + 10 * MINUTE;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(during);
+  });
+  afterAll(() => {
+    vi.useRealTimers();
+  });
+
   it('makes each outage one trace-linked checkout incident', async () => {
-    // End at the last settled bucket: a session still in progress grows between reads.
     const now = Math.floor((Date.now() - MINUTE) / BUCKET_MS) * BUCKET_MS - 1;
     const { result, ms } = await timed(() =>
       call<{ sessions: Session[] }>(
