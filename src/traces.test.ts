@@ -287,7 +287,7 @@ describe('service map', () => {
 });
 
 describe('correlation', () => {
-  it('groups each incident window into a trace-linked checkout session', async () => {
+  it('makes each outage one trace-linked checkout incident', async () => {
     // End at the last settled bucket: a session still in progress grows between reads.
     const now = Math.floor((Date.now() - MINUTE) / BUCKET_MS) * BUCKET_MS - 1;
     const { result, ms } = await timed(() =>
@@ -298,10 +298,14 @@ describe('correlation', () => {
     );
     expect(ms).toBeLessThan(1500);
     const sessions = result.sessions;
-    const starts = sessions.map((s) => s.windowStart);
-    expect([...starts].sort().reverse()).toEqual(starts);
+    const ends = sessions.map((s) => s.windowEnd);
+    expect([...ends].sort().reverse()).toEqual(ends);
     const linked = sessions.filter((s) => s.triggerType === 'trace_id_link');
-    expect(linked.length).toBeGreaterThanOrEqual(12);
+    // Four outages a day, each one incident and not one per 5-minute window.
+    expect(linked.length).toBeGreaterThanOrEqual(3);
+    expect(linked.length).toBeLessThanOrEqual(8);
+    const minutes = (s: Session) => (Date.parse(s.windowEnd) - Date.parse(s.windowStart)) / MINUTE;
+    expect(Math.max(...linked.map(minutes))).toBeGreaterThan(15);
     expect(linked[0].serviceName).toBe('checkout');
     expect(linked[0].triggerSummary).toContain('payments');
 
@@ -315,10 +319,22 @@ describe('correlation', () => {
       `/correlation/sessions/${PROJECT_ID}/${busiest.id}`,
     );
     expect(detail.session).toEqual(busiest);
-    const logs = detail.signals.filter((s) => s.signalType === 'log').length;
-    const spans = detail.signals.filter((s) => s.signalType === 'span').length;
-    expect(busiest.triggerSummary).toContain(`${logs} error log(s), ${spans} error span(s)`);
+    expect(detail.signalCount).toBe(busiest.errorLogs! + busiest.errorSpans!);
+    expect(detail.signals.length).toBe(Math.min(300, detail.signalCount!));
     expect(detail.signals.some((s) => s.log?.message.includes('HikariPool-1'))).toBe(true);
+
+    // A failing monitor is an incident of its own, named after it.
+    const monitor = sessions.find(
+      (s) => s.triggerType === 'monitor_down' && s.serviceName === 'Checkout API health',
+    )!;
+    expect(monitor.monitorId).toBeTruthy();
+    const runs = await call<SessionDetail>(
+      'GET',
+      `/correlation/sessions/${PROJECT_ID}/${monitor.id}`,
+    );
+    expect(runs.session).toEqual(monitor);
+    expect(runs.signalCount).toBe(monitor.errorLogs);
+    expect(runs.signals.every((s) => s.log?.message.startsWith('Checkout API health'))).toBe(true);
 
     // Repeat reads are cached and identical.
     const again = await timed(() =>
