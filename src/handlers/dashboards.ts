@@ -152,7 +152,7 @@ export const SPAN_METRICS = new Set([
 ]);
 export const SPAN_GROUPS = new Set(['service_name', 'name', 'status_code', 'kind']);
 const VARIABLE_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const VARIABLE_SOURCES = new Set(['static', 'metricLabel', 'services']);
+const VARIABLE_SOURCES = new Set(['static', 'metricLabel', 'services', 'logField']);
 
 const bad = (message: string): never => {
   throw new DemoError(400, message);
@@ -233,6 +233,13 @@ export function normalizeVariables(variables: Variable[] | undefined): Variable[
     }
     if (variable.source === 'static' && !variable.staticValues?.length) {
       bad(`variable "${variable.key}": staticValues is required for source static`);
+    }
+    if (variable.source === 'logField') {
+      variable.logFieldName = variable.logFieldName?.trim();
+      variable.logServiceName = variable.logServiceName?.trim();
+      if (!variable.logFieldName) {
+        bad(`variable "${variable.key}": logFieldName is required for source logField`);
+      }
     }
   }
   return list;

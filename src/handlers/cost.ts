@@ -25,7 +25,7 @@ import type {
   RecommendationUpdate,
   ResourceCostResponse,
 } from '../../entity/cost';
-import { DemoError, type DemoRequest, type Router } from '../router';
+import { DemoError, type DemoRequest, type Router, notInDemo } from '../router';
 import { recordAudit } from '../seed/audit';
 import {
   AWS_CONNECTION_NAME,
@@ -1287,6 +1287,7 @@ export function register(r: Router) {
     const request = body<ExploreRequest>(req);
     return facets(projectsOf(request.projectId), request);
   });
+  r.delete('/cloud-cost/connections/:id', () => notInDemo('Removing cost data'));
   r.get('/cloud-cost/resource', (req) =>
     resourceCost(
       projectsOf(req.query.get('projectId')),

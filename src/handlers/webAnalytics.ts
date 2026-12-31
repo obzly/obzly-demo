@@ -44,7 +44,13 @@ interface StoredSettings {
   staticExtensions: string;
   geoEnabled: boolean;
   sourceNames: Record<string, string>;
+  /** Missing on settings saved by the demo of an earlier release: on. */
+  buildEnabled?: boolean;
+  countInTotals?: boolean;
 }
+
+/** Hourly summaries stop this long after the report was last opened. */
+const SUMMARIES_KEPT = 30 * DAY;
 
 const stored = collection<StoredSettings>('webAnalyticsSettings', () => []);
 
@@ -117,6 +123,8 @@ function sourceView(
     hasUserAgent: true,
     hasDuration: true,
     hasTls: false,
+    hasBytes: true,
+    countInTotals: settingsOf(projectId).countInTotals !== false,
     mergedFrom: [],
     firstSeen: new Date(dataStart(now)).toISOString(),
     lastSeen: new Date(now - 2_000).toISOString(),
@@ -218,6 +226,14 @@ const METHODS: Mix = [
   ['OPTIONS', 0.005],
 ];
 
+const CRAWLERS: Mix = [
+  ['Googlebot', 0.46],
+  ['Bingbot', 0.21],
+  ['AhrefsBot', 0.13],
+  ['GPTBot', 0.11],
+  ['Other', 0.09],
+];
+
 /** Client networks (documentation ranges), each with an address in it and its country. */
 const NETWORKS: { cidr: string; address: string; country: string; share: number }[] = [
   { cidr: '203.0.113.0/24', address: '203.0.113.45', country: 'IE', share: 0.16 },
@@ -311,6 +327,8 @@ function totalsOf(tally: Tally, bots: number): WebAnalyticsTotals {
     visitors: Math.round(tally.requests * VISITORS_PER_REQUEST),
     failed: tally.s5,
     notFound: tally.notFound,
+    // Pages opened: no static files, redirects or errors.
+    pageViews: Math.round(tally.s2 * (1 - STATIC_SHARE)),
     bytes: Math.round(tally.requests * AVG_BYTES),
     botRequests: bots,
     p95Ms: tally.requests ? Math.round(171 + 4000 * Math.min(0.75, share5xx * 15)) : null,
@@ -339,7 +357,8 @@ function report(projectId: string, query: URLSearchParams, now = Date.now()): We
     throw new DemoError(400, 'from must be before to, and the range at most 400 days');
   const wanted = (query.get('sources') ?? '').split(',').filter(Boolean);
   const host = query.get('host') ?? '';
-  const included = !wanted.length || wanted.includes(SOURCE_KEY);
+  const included = wanted.length ? wanted.includes(SOURCE_KEY) : settings.countInTotals !== false;
+  const buildEnabled = settings.buildEnabled !== false;
   const hostShare = host ? (HOSTS.find(([h]) => h === host)?.[1] ?? 0) : 1;
   const keep = (included ? hostShare : 0) * (settings.excludeBots ? 1 - BOT_SHARE : 1);
   const botScale = (included ? hostShare : 0) * BOT_SHARE;
@@ -537,6 +556,11 @@ function report(projectId: string, query: URLSearchParams, now = Date.now()): We
     hosts,
     totals,
     previous,
+    summaries: {
+      enabled: buildEnabled,
+      until: buildEnabled ? new Date(now + SUMMARIES_KEPT).toISOString() : null,
+      started: false,
+    },
     series,
     heatmap,
     panels: {
@@ -568,6 +592,12 @@ function report(projectId: string, query: URLSearchParams, now = Date.now()): We
         : [],
       tls: [],
       status: statusRows,
+      crawlers: spread(CRAWLERS, bots, seed, (key, hits) => ({
+        key,
+        hits,
+        bytes: hits * 7_200,
+        errors5xx: 0,
+      })),
     },
     geo,
     ipMode: settings.ipMode,
@@ -661,6 +691,10 @@ function settingsView(projectId: string, now = Date.now()): WebAnalyticsSettings
     schema: SCHEMA,
     canManage: true,
     buildDelayMinutes: BUILD_DELAY_MINUTES,
+    buildEnabled: settings.buildEnabled !== false,
+    summariesUntil:
+      settings.buildEnabled !== false ? new Date(now + SUMMARIES_KEPT).toISOString() : null,
+    failedHours: 0,
   };
 }
 
@@ -678,6 +712,7 @@ function updateSettings(projectId: string, update: WebAnalyticsSettingsUpdate) {
   }
   if (update.excludeBots !== undefined) next.excludeBots = update.excludeBots;
   if (update.geoEnabled !== undefined) next.geoEnabled = update.geoEnabled;
+  if (update.buildEnabled !== undefined) next.buildEnabled = update.buildEnabled;
   if (update.staticExtensions !== undefined) {
     next.staticExtensions = [
       ...new Set(
@@ -698,6 +733,7 @@ function updateSettings(projectId: string, update: WebAnalyticsSettingsUpdate) {
       names[source.key] = source.name.trim().slice(0, 100);
     else delete names[source.key];
     next.sourceNames = names;
+    if (source.countInTotals !== undefined) next.countInTotals = source.countInTotals;
   }
   if (stored.get(projectId)) stored.update(projectId, next);
   else stored.insert(next);

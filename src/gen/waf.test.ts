@@ -2,7 +2,9 @@
 import { describe, expect, it } from 'vitest';
 
 import type { Panel } from '../../entity/dashboards';
-import { awsWafTabs } from '../../features/dashboards/lib/awsWafTemplate';
+import { awsWafTabs, awsWafVariables } from '../../features/dashboards/lib/awsWafTemplate';
+import { applyVariablesToPanel } from '../../features/dashboards/lib/dashboardVariables';
+import { logFieldValuesPanel } from '../../features/dashboards/lib/logFieldVariable';
 import { aggregateLogPanel } from '../handlers/logs';
 import { PROJECT_ID, STAGING_PROJECT_ID } from '../world';
 import { type GenLog, walkLogs } from './logs';
@@ -26,12 +28,19 @@ const run = (panel: Panel) =>
   });
 
 describe('AWS WAF sample traffic', () => {
-  it('fills every log panel of the preset', () => {
-    const empty = awsWafTabs()
+  it('fills every log panel of the preset, with and without a web ACL chosen', () => {
+    const variables = awsWafVariables();
+    const [webAcl] = run(logFieldValuesPanel(variables[0]));
+    expect(webAcl.groupKey).toContain(':regional/webacl/harborline-edge/');
+    const panels = awsWafTabs()
       .flatMap((tab) => tab.panels)
-      .filter((panel) => panel.source === 'logs' && !run(panel).length)
-      .map((panel) => panel.title);
-    expect(empty).toEqual([]);
+      .filter((panel) => panel.source === 'logs');
+    for (const values of [{}, { webacl: webAcl.groupKey! }] as Record<string, string>[]) {
+      const empty = panels
+        .filter((panel) => !run(applyVariablesToPanel(panel, values, variables)).length)
+        .map((panel) => panel.title);
+      expect(empty).toEqual([]);
+    }
   });
 
   it('is mostly allowed, in production only, with fields that match the record', () => {
