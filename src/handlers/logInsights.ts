@@ -21,6 +21,7 @@ import {
 } from '../gen/logs';
 import { fieldValue, matcher } from '../query/evalNode';
 import { DemoError, type Router } from '../router';
+import { dataStart } from '../world';
 import { requireProject } from './bootstrap';
 import { logStats, patternVersionSince, resolveRange } from './logs';
 
@@ -33,6 +34,7 @@ const TREND_MAX_BUCKETS = 60;
 const TREND_MIN_COUNT = 5;
 const EXPLAIN_MAX_FIELDS = 12;
 const VOLUME_TOP_SERVICES = 6;
+const VOLUME_LISTED_SERVICES = 50;
 const VOLUME_NOISY = 10;
 const HEALTH_MAX_TILES = 150;
 const SEP = '\u0001';
@@ -292,8 +294,30 @@ function volume(projectId: string, requestedDays: number | undefined) {
     .sort((a, b) => b[1] - a[1])
     .map(([name, count]) => ({ name, count }));
 
+  // Lines per service in the last 7 full days and in the 7 before, for the week on week column.
+  const byService = (from: number, to: number) =>
+    totalsBy(projectId, from, to, DAY, all, (log) => log.fields.service_name ?? '', 96);
+  const lastWeek = byService(today - 7 * DAY, today);
+  // The demo's logs start a few hours into the week before: scale what is there to 7 days.
+  const beforeFrom = Math.max(today - 14 * DAY, dataStart());
+  const covered = today - 7 * DAY - beforeFrom;
+  const weekBefore = covered > 5 * DAY ? byService(beforeFrom, today - 7 * DAY) : undefined;
+  const topServices = ranked
+    .filter((row) => row.name)
+    .slice(0, VOLUME_LISTED_SERVICES)
+    .map((row) => ({
+      name: row.name,
+      source: row.name,
+      total: row.total,
+      last7Days: lastWeek.get(row.name) ?? 0,
+      previous7Days: weekBefore
+        ? Math.round(((weekBefore.get(row.name) ?? 0) * 7 * DAY) / covered)
+        : undefined,
+    }));
+
   const stats = logStats(projectId);
   const noisyCounts = totalsBy(projectId, weekAgo, now, 6 * HOUR, all, (log) => log.template, 48);
+  const dayCounts = totalsBy(projectId, now - DAY, now, HOUR, all, (log) => log.template, 24);
   const activeDays = Math.max(1, perDay.slice(-7).filter((c) => c > 0).length);
   const noisy = [...noisyCounts.entries()]
     .sort((a, b) => b[1] - a[1])
@@ -307,7 +331,12 @@ function volume(projectId: string, requestedDays: number | undefined) {
         service: templateServices.get(template) ?? '',
         level: meta?.level ?? 'info',
         count,
-        perDay: count / activeDays,
+        // The last 24 hours, and the usual day before them.
+        perDay: dayCounts.get(template) ?? 0,
+        usualPerDay:
+          activeDays > 1
+            ? Math.max(0, count - (dayCounts.get(template) ?? 0)) / (activeDays - 1)
+            : undefined,
       };
     });
   const storedBytes = Math.round(stats.totalSizeMb * 1024 * 1024);
@@ -321,6 +350,9 @@ function volume(projectId: string, requestedDays: number | undefined) {
     rawBytesPerLine: stats.totalLogs ? (stats.rawSizeMb * 1024 * 1024) / stats.totalLogs : 0,
     storedBytes,
     noisy,
+    topServices,
+    serviceCount: ranked.filter((row) => row.name).length,
+    oldestStored: new Date(dataStart()).toISOString(),
     partial: false,
   };
 }

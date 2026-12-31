@@ -460,6 +460,7 @@ describe('UI query catalogue against the generated metrics', () => {
   it('fills every Infrastructure chart', () => {
     const payments = podsFor(workloadByService.get('payments')!, NOW)[0];
     const base = {
+      key: '',
       cluster: CLUSTER,
       namespace: '',
       node: '',
